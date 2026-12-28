@@ -86,7 +86,14 @@ export const api = {
 
   // IAM
   listMemberships: (orgId, signal) => http(`/v1/organizations/${orgId}/memberships`, { signal }),
+  upsertMembership: (orgId, body) =>
+    http(`/v1/organizations/${orgId}/memberships`, { method: 'PUT', body: JSON.stringify(body) }),
   listBindings: (orgId, signal) => http(`/v1/organizations/${orgId}/policy-bindings`, { signal }),
+  upsertBinding: (orgId, bindingId, body) =>
+    http(`/v1/organizations/${orgId}/policy-bindings/${bindingId}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
 
   // Harness Run Grants & Broker
   listRunGrants: (orgId, signal) => http(`/v1/organizations/${orgId}/run-grants`, { signal }),
@@ -95,13 +102,59 @@ export const api = {
   revokeRunGrant: (orgId, runId) =>
     http(`/v1/organizations/${orgId}/run-grants/${runId}/revoke`, { method: 'POST' }),
 
-  // Leases
+  // Engines, Roles & Dynamic Leases
+  listEngines: (orgId, signal) => http(`/v1/organizations/${orgId}/engines`, { signal }),
+  createEngine: (orgId, body) =>
+    http(`/v1/organizations/${orgId}/engines`, { method: 'POST', body: JSON.stringify(body) }),
+  listEngineRoles: (orgId, signal) => http(`/v1/organizations/${orgId}/engine-roles`, { signal }),
+  createEngineRole: (orgId, engineId, body) =>
+    http(`/v1/organizations/${orgId}/engines/${engineId}/roles`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   listLeases: (orgId, signal) => http(`/v1/organizations/${orgId}/leases`, { signal }),
+  issueLease: (orgId, roleId, ttlSeconds) =>
+    http(`/v1/organizations/${orgId}/engine-roles/${roleId}/leases`, {
+      method: 'POST',
+      body: JSON.stringify({ ttl_seconds: ttlSeconds }),
+    }),
+  renewLease: (orgId, leaseId, incrementSeconds = 300) =>
+    http(`/v1/organizations/${orgId}/leases/${leaseId}/renew`, {
+      method: 'POST',
+      body: JSON.stringify({ increment_seconds: incrementSeconds }),
+    }),
   revokeLease: (orgId, leaseId) =>
     http(`/v1/organizations/${orgId}/leases/${leaseId}/revoke`, { method: 'POST' }),
+  reconcileLeases: (orgId) =>
+    http(`/v1/organizations/${orgId}/leases/reconcile`, { method: 'POST' }),
 
   // Audit & System Seal
   listAudit: (orgId, signal) => http(`/v1/organizations/${orgId}/audit-events`, { signal }),
+  verifyAuditChain: (orgId, signal) =>
+    http(`/v1/organizations/${orgId}/audit-events/verify`, { signal }),
+  createAuditCheckpoint: (orgId) =>
+    http(`/v1/organizations/${orgId}/audit-events/checkpoint`, { method: 'POST' }),
+  listAuditCheckpoints: (orgId, signal) =>
+    http(`/v1/organizations/${orgId}/audit-events/checkpoints`, { signal }),
+  exportAuditSiem: (orgId) => http(`/v1/organizations/${orgId}/audit-events/export`),
+
+  // Organization Guardrails, KEK Rotation, Rotation Jobs & Approvals
+  updateOrg: (orgId, body) =>
+    http(`/v1/organizations/${orgId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  rotateTenantKek: (orgId) =>
+    http(`/v1/organizations/${orgId}/keys/rotate`, { method: 'POST' }),
+  listRotationJobs: (orgId, signal) =>
+    http(`/v1/organizations/${orgId}/rotation-jobs`, { signal }),
+  advanceRotationJob: (orgId, jobId) =>
+    http(`/v1/organizations/${orgId}/rotation-jobs/${jobId}/advance`, { method: 'POST' }),
+  listApprovals: (orgId, signal) => http(`/v1/organizations/${orgId}/approvals`, { signal }),
+  createApproval: (orgId, body) =>
+    http(`/v1/organizations/${orgId}/approvals`, { method: 'POST', body: JSON.stringify(body) }),
+  approveRequest: (orgId, approvalId) =>
+    http(`/v1/organizations/${orgId}/approvals/${approvalId}/approve`, { method: 'POST' }),
+  rejectRequest: (orgId, approvalId) =>
+    http(`/v1/organizations/${orgId}/approvals/${approvalId}/reject`, { method: 'POST' }),
+
   getSealStatus: (signal) => http('/v1/system/seal', { signal }),
   lockSystem: (orgId, reason) =>
     http(`/v1/organizations/${orgId}/system/lock`, {

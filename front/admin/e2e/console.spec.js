@@ -18,7 +18,7 @@ test.describe('Enterprise WASM Secret Manager Admin UI', () => {
   test('redirects unauthenticated users to /login with OIDC PKCE button', async ({ page }) => {
     await page.goto('/secrets');
     await expect(page).toHaveURL(/\/login$/);
-    await expect(page.getByRole('heading', { name: /Sign in to WASM Secret Manager/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Sign in to Secret Manager/i })).toBeVisible();
     await expect(page.getByRole('button', { name: /Sign in with OIDC Hub/i })).toBeVisible();
   });
 

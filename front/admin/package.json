@@ -7,10 +7,14 @@
     "dev": "node dev.js",
     "build": "node buildJs.js --prod",
     "build:dev": "node buildJs.js",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:docs": "node e2e/run-wasi-docs.mjs"
   },
   "dependencies": {
     "esbuild": "0.28.2",
     "lit-html": "^3.3.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
   }
 }

@@ -89,22 +89,27 @@ class RunsPage extends BaseComponent {
     const { grants, secrets, loading } = this._state;
     return html`
       <div class="page-header">
-        <h1>Harness Run Grants (Opaque Credential Broker)</h1>
+        <div>
+          <h1>Harness Run Grants</h1>
+          <p class="page-subtitle">Bind logical credential names to immutable secrets for a single agent run with zero plaintext disclosure.</p>
+        </div>
+        <span class="badge badge-info">Opaque Broker · credential.use</span>
+      </div>
+
+      <div class="tabs">
+        <span class="tab active">Run Grants (${grants.length})</span>
+        <span class="tab">Typed Connectors</span>
       </div>
 
       <div class="card">
         <h2>Issue Run-Scoped Delegation Grant</h2>
-        <p class="muted">
-          Bind logical names (e.g. <code>github-read</code>) to immutable secrets for a single agent run.
-          Models only propose the binding name; the broker executes operations without disclosing secret bytes.
-        </p>
-        <form style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end;" @submit=${(e) => this._createGrant(e)}>
+        <form style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end; margin-top:0.65rem;" @submit=${(e) => this._createGrant(e)}>
           <div class="form-row" style="margin:0;">
             <label>Actor / Agent ID</label>
             <input class="input" required .value=${this._state.actorId} @input=${(e) => this.setState({ actorId: e.target.value })} />
           </div>
           <div class="form-row" style="margin:0;">
-            <label>Approved Tools (comma-separated)</label>
+            <label>Approved Tools</label>
             <input class="input" required .value=${this._state.tools} @input=${(e) => this.setState({ tools: e.target.value })} />
           </div>
           <div class="form-row" style="margin:0;">
@@ -117,11 +122,11 @@ class RunsPage extends BaseComponent {
               ${secrets.map((s) => html`<option value=${s.secret_id} ?selected=${s.secret_id === this._state.bindingSecretId}>${s.name}</option>`)}
             </select>
           </div>
-          <div class="form-row" style="margin:0; width:90px;">
+          <div class="form-row" style="margin:0; width:82px;">
             <label>Max Uses</label>
             <input class="input" type="number" min="1" .value=${this._state.maxUses} @input=${(e) => this.setState({ maxUses: e.target.value })} />
           </div>
-          <div class="form-row" style="margin:0; width:100px;">
+          <div class="form-row" style="margin:0; width:90px;">
             <label>TTL (s)</label>
             <input class="input" type="number" min="30" .value=${this._state.ttlSeconds} @input=${(e) => this.setState({ ttlSeconds: e.target.value })} />
           </div>
@@ -129,14 +134,14 @@ class RunsPage extends BaseComponent {
         </form>
       </div>
 
-      <div class="card">
-        ${loading ? html`<div role="status" class="muted">Loading run grants…</div>` : ''}
+      <div class="table-wrap">
+        ${loading ? html`<div role="status" class="muted" style="padding:1rem;">Loading run grants…</div>` : ''}
         <table class="table">
           <thead>
             <tr>
               <th>Run ID</th>
               <th>Actor</th>
-              <th>Tools</th>
+              <th>Approved Tools</th>
               <th>Budget</th>
               <th>State</th>
               <th></th>
@@ -146,12 +151,12 @@ class RunsPage extends BaseComponent {
             ${grants.map(
               (g) => html`
                 <tr>
-                  <td class="mono">${g.run_id}</td>
-                  <td>${g.actor_id}</td>
-                  <td>${(g.approved_tools || []).join(', ')}</td>
-                  <td>${g.used_count} / ${g.max_uses}</td>
+                  <td class="mono muted">${g.run_id}</td>
+                  <td><strong>${g.actor_id}</strong></td>
+                  <td class="mono">${(g.approved_tools || []).join(', ')}</td>
+                  <td><span class="badge">${g.used_count} / ${g.max_uses}</span></td>
                   <td><span class="badge ${g.state === 'active' ? 'badge-success' : 'badge-danger'}">${g.state}</span></td>
-                  <td>
+                  <td style="text-align:right;">
                     ${g.state === 'active'
                       ? html`<button class="btn btn-danger" @click=${() => this._revoke(g.run_id)}>Revoke</button>`
                       : ''}
@@ -169,7 +174,22 @@ class RunsPage extends BaseComponent {
 class LeasesPage extends BaseComponent {
   constructor() {
     super();
-    this._state = { loading: false, leases: [] };
+    this._state = {
+      loading: false,
+      tab: 'leases',
+      leases: [],
+      engines: [],
+      roles: [],
+      engName: '',
+      engType: 'http_typed_connector',
+      engDestinations: 'https://api.github.com',
+      engMethods: 'GET,POST',
+      engAuthMode: 'bearer',
+      roleEngineId: '',
+      roleName: '',
+      roleDefaultTtl: 300,
+      roleMaxTtl: 3600,
+    };
   }
 
   connectedCallback() {
@@ -189,12 +209,93 @@ class LeasesPage extends BaseComponent {
     if (!orgId) return;
     this.setState({ loading: true });
     try {
-      const res = await api.listLeases(orgId, this.signal);
-      this.setState({ loading: false, leases: res.items || [] });
+      const [leasesRes, enginesRes, rolesRes] = await Promise.all([
+        api.listLeases(orgId, this.signal),
+        api.listEngines(orgId, this.signal).catch(() => ({ items: [] })),
+        api.listEngineRoles(orgId, this.signal).catch(() => ({ items: [] })),
+      ]);
+      const engines = enginesRes.items || [];
+      this.setState({
+        loading: false,
+        leases: leasesRes.items || [],
+        engines,
+        roles: rolesRes.items || [],
+        roleEngineId: this._state.roleEngineId || engines[0]?.engine_id || '',
+      });
     } catch (err) {
       if (err.name === 'AbortError') return;
       appStore.toast(err.message, 'error');
       this.setState({ loading: false });
+    }
+  }
+
+  async _createEngine(e) {
+    e.preventDefault();
+    const orgId = appStore.state.orgId;
+    const { engName, engType, engDestinations, engMethods, engAuthMode } = this._state;
+    const allowed_destinations = engDestinations.split(',').map((s) => s.trim()).filter(Boolean);
+    const config_metadata =
+      engType === 'http_typed_connector'
+        ? {
+            allowed_methods: engMethods.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
+            auth_mode: engAuthMode,
+          }
+        : {};
+    try {
+      await api.createEngine(orgId, {
+        name: engName.trim(),
+        engine_type: engType,
+        allowed_destinations,
+        config_metadata,
+      });
+      appStore.toast(`Engine ${engName.trim()} configured`, 'success');
+      this.setState({ engName: '' });
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _createRole(e) {
+    e.preventDefault();
+    const orgId = appStore.state.orgId;
+    const { roleEngineId, roleName, roleDefaultTtl, roleMaxTtl } = this._state;
+    if (!roleEngineId) return;
+    try {
+      await api.createEngineRole(orgId, roleEngineId, {
+        name: roleName.trim(),
+        default_ttl_seconds: Number(roleDefaultTtl),
+        max_ttl_seconds: Number(roleMaxTtl),
+        renewable: true,
+      });
+      appStore.toast(`Role ${roleName.trim()} created`, 'success');
+      this.setState({ roleName: '' });
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _issueLease(roleId) {
+    const orgId = appStore.state.orgId;
+    try {
+      await api.issueLease(orgId, roleId, 300);
+      appStore.toast('Dynamic lease issued', 'success');
+      this.setState({ tab: 'leases' });
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _renew(leaseId) {
+    const orgId = appStore.state.orgId;
+    try {
+      await api.renewLease(orgId, leaseId, 300);
+      appStore.toast('Lease renewed (+300s)', 'success');
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
     }
   }
 
@@ -209,40 +310,161 @@ class LeasesPage extends BaseComponent {
     }
   }
 
+  async _reconcile() {
+    const orgId = appStore.state.orgId;
+    try {
+      const res = await api.reconcileLeases(orgId);
+      appStore.toast(`Reconciled ${res.reconciled} expired leases (${res.failed} failed)`, 'info');
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
   template() {
-    const { leases, loading } = this._state;
+    const { leases, engines, roles, tab, loading } = this._state;
     return html`
-      <div class="page-header"><h1>Dynamic Credential Leases</h1></div>
-      <div class="card">
-        ${loading ? html`<div role="status" class="muted">Loading leases…</div>` : ''}
-        ${!loading && leases.length === 0
-          ? html`<p class="muted">No dynamic leases issued yet.</p>`
-          : html`
-              <table class="table">
-                <thead>
-                  <tr><th>Lease ID</th><th>Provider Ref</th><th>State</th><th>Gen</th><th>Expires</th><th></th></tr>
-                </thead>
-                <tbody>
-                  ${leases.map(
-                    (l) => html`
-                      <tr>
-                        <td class="mono">${l.lease_id}</td>
-                        <td class="mono">${l.provider_resource_ref}</td>
-                        <td><span class="badge ${l.state === 'active' ? 'badge-success' : 'badge-warning'}">${l.state}</span></td>
-                        <td>g${l.generation}</td>
-                        <td>${l.expires_at}</td>
-                        <td>
-                          ${l.state === 'active'
-                            ? html`<button class="btn btn-danger" @click=${() => this._revoke(l.lease_id)}>Revoke</button>`
-                            : ''}
-                        </td>
-                      </tr>
-                    `,
-                  )}
-                </tbody>
-              </table>
-            `}
+      <div class="page-header">
+        <div>
+          <h1>Dynamic Leases & Engines</h1>
+          <p class="page-subtitle">Configure typed HTTP connectors, PostgreSQL read-only engines, TTL roles, and reconcile expired leases.</p>
+        </div>
+        <button class="btn" @click=${() => this._reconcile()}>Reconcile Expired</button>
       </div>
+
+      <div class="tabs">
+        <span class="tab ${tab === 'leases' ? 'active' : ''}" style="cursor:pointer;" @click=${() => this.setState({ tab: 'leases' })}>
+          Active Leases (${leases.length})
+        </span>
+        <span class="tab ${tab === 'engines' ? 'active' : ''}" style="cursor:pointer;" @click=${() => this.setState({ tab: 'engines' })}>
+          Engines & Roles (${engines.length})
+        </span>
+      </div>
+
+      ${tab === 'engines'
+        ? html`
+            <div class="card">
+              <h2>Configure Engine / Typed Connector</h2>
+              <form style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end; margin-top:0.65rem;" @submit=${(e) => this._createEngine(e)}>
+                <div class="form-row" style="margin:0;">
+                  <label>Engine Slug</label>
+                  <input class="input" required placeholder="github-connector" .value=${this._state.engName} @input=${(e) => this.setState({ engName: e.target.value })} />
+                </div>
+                <div class="form-row" style="margin:0;">
+                  <label>Type</label>
+                  <select class="input" @change=${(e) => this.setState({ engType: e.target.value })}>
+                    <option value="http_typed_connector" ?selected=${this._state.engType === 'http_typed_connector'}>http_typed_connector</option>
+                    <option value="postgres_readonly" ?selected=${this._state.engType === 'postgres_readonly'}>postgres_readonly</option>
+                  </select>
+                </div>
+                <div class="form-row" style="margin:0; min-width:210px;">
+                  <label>Allowed Destinations</label>
+                  <input class="input" .value=${this._state.engDestinations} @input=${(e) => this.setState({ engDestinations: e.target.value })} />
+                </div>
+                <div class="form-row" style="margin:0; width:120px;">
+                  <label>Methods</label>
+                  <input class="input" .value=${this._state.engMethods} @input=${(e) => this.setState({ engMethods: e.target.value })} />
+                </div>
+                <div class="form-row" style="margin:0;">
+                  <label>Auth Mode</label>
+                  <select class="input" @change=${(e) => this.setState({ engAuthMode: e.target.value })}>
+                    <option value="bearer">Bearer</option>
+                    <option value="x-api-key">X-API-Key</option>
+                  </select>
+                </div>
+                <button class="btn btn-primary" type="submit">Create Engine</button>
+              </form>
+            </div>
+
+            ${engines.length > 0
+              ? html`
+                  <div class="card">
+                    <h2>Create Lease Role</h2>
+                    <form style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end; margin-top:0.65rem;" @submit=${(e) => this._createRole(e)}>
+                      <div class="form-row" style="margin:0;">
+                        <label>Engine</label>
+                        <select class="input" @change=${(e) => this.setState({ roleEngineId: e.target.value })}>
+                          ${engines.map((en) => html`<option value=${en.engine_id} ?selected=${en.engine_id === this._state.roleEngineId}>${en.name}</option>`)}
+                        </select>
+                      </div>
+                      <div class="form-row" style="margin:0;">
+                        <label>Role Slug</label>
+                        <input class="input" required placeholder="ro-analyst" .value=${this._state.roleName} @input=${(e) => this.setState({ roleName: e.target.value })} />
+                      </div>
+                      <div class="form-row" style="margin:0; width:100px;">
+                        <label>TTL (s)</label>
+                        <input class="input" type="number" min="30" .value=${this._state.roleDefaultTtl} @input=${(e) => this.setState({ roleDefaultTtl: e.target.value })} />
+                      </div>
+                      <button class="btn btn-primary" type="submit">Create Role</button>
+                    </form>
+                  </div>
+                `
+              : ''}
+
+            <div class="table-wrap">
+              <div style="padding:0.85rem 0.9rem; border-bottom:1px solid var(--border-subtle); font-weight:600; font-size:0.88rem;">
+                Configured Roles (${roles.length})
+              </div>
+              ${roles.length === 0
+                ? html`<p class="muted" style="padding:1rem; margin:0;">No engine roles configured yet.</p>`
+                : html`
+                    <table class="table">
+                      <thead><tr><th>Role</th><th>Default / Max TTL</th><th>Renewable</th><th></th></tr></thead>
+                      <tbody>
+                        ${roles.map(
+                          (r) => html`
+                            <tr>
+                              <td><strong>${r.name}</strong><div class="mono muted">${r.role_id}</div></td>
+                              <td>${r.default_ttl_seconds}s / ${r.max_ttl_seconds}s</td>
+                              <td>${r.renewable ? 'Yes' : 'No'}</td>
+                              <td style="text-align:right;">
+                                <button class="btn btn-primary" @click=${() => this._issueLease(r.role_id)}>Issue Lease</button>
+                              </td>
+                            </tr>
+                          `,
+                        )}
+                      </tbody>
+                    </table>
+                  `}
+            </div>
+          `
+        : html`
+            <div class="table-wrap">
+              ${loading ? html`<div role="status" class="muted" style="padding:1rem;">Loading leases…</div>` : ''}
+              ${!loading && leases.length === 0
+                ? html`<p class="muted" style="padding:1.25rem; margin:0;">No dynamic leases issued yet. Switch to Engines & Roles to configure one.</p>`
+                : html`
+                    <table class="table">
+                      <thead>
+                        <tr><th>Lease ID</th><th>Provider Ref</th><th>State</th><th>Gen</th><th>Expires</th><th></th></tr>
+                      </thead>
+                      <tbody>
+                        ${leases.map(
+                          (l) => html`
+                            <tr>
+                              <td class="mono muted">${l.lease_id}</td>
+                              <td class="mono">${l.provider_resource_ref}</td>
+                              <td><span class="badge ${l.state === 'active' ? 'badge-success' : 'badge-warning'}">${l.state}</span></td>
+                              <td>g${l.generation}</td>
+                              <td class="mono muted">${l.expires_at}</td>
+                              <td style="text-align:right;">
+                                <div style="display:inline-flex; gap:0.4rem;">
+                                  ${l.state === 'active' && l.renewable
+                                    ? html`<button class="btn" @click=${() => this._renew(l.lease_id)}>Renew</button>`
+                                    : ''}
+                                  ${l.state === 'active'
+                                    ? html`<button class="btn btn-danger" @click=${() => this._revoke(l.lease_id)}>Revoke</button>`
+                                    : ''}
+                                </div>
+                              </td>
+                            </tr>
+                          `,
+                        )}
+                      </tbody>
+                    </table>
+                  `}
+            </div>
+          `}
     `;
   }
 }
@@ -250,7 +472,17 @@ class LeasesPage extends BaseComponent {
 class PoliciesPage extends BaseComponent {
   constructor() {
     super();
-    this._state = { loading: false, memberships: [], bindings: [] };
+    this._state = {
+      loading: false,
+      memberships: [],
+      bindings: [],
+      memIssuer: 'http://localhost:8080/oidc',
+      memSubject: '',
+      memRole: 'credential_consumer',
+      bindPrincipalId: '',
+      bindEffect: 'deny',
+      bindAction: 'secret.payload.access',
+    };
   }
 
   connectedCallback() {
@@ -274,7 +506,13 @@ class PoliciesPage extends BaseComponent {
         api.listMemberships(orgId, this.signal),
         api.listBindings(orgId, this.signal),
       ]);
-      this.setState({ loading: false, memberships: m.items || [], bindings: b.items || [] });
+      const memberships = m.items || [];
+      this.setState({
+        loading: false,
+        memberships,
+        bindings: b.items || [],
+        bindPrincipalId: this._state.bindPrincipalId || memberships[0]?.principal_id || '',
+      });
     } catch (err) {
       if (err.name === 'AbortError') return;
       appStore.toast(err.message, 'error');
@@ -282,36 +520,144 @@ class PoliciesPage extends BaseComponent {
     }
   }
 
+  async _saveMembership(e) {
+    e.preventDefault();
+    const orgId = appStore.state.orgId;
+    try {
+      await api.upsertMembership(orgId, {
+        issuer: this._state.memIssuer.trim(),
+        subject: this._state.memSubject.trim(),
+        role: this._state.memRole,
+        active: true,
+      });
+      appStore.toast('Tenant membership updated', 'success');
+      this.setState({ memSubject: '' });
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _saveBinding(e) {
+    e.preventDefault();
+    const orgId = appStore.state.orgId;
+    if (!this._state.bindPrincipalId) return;
+    try {
+      await api.upsertBinding(orgId, crypto.randomUUID(), {
+        principal_id: this._state.bindPrincipalId,
+        effect: this._state.bindEffect,
+        actions: [this._state.bindAction],
+      });
+      appStore.toast('Policy binding created', 'success');
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
   template() {
     const { memberships, bindings } = this._state;
     return html`
-      <div class="page-header"><h1>IAM & Policy Bindings</h1></div>
+      <div class="page-header">
+        <div>
+          <h1>IAM & Policies</h1>
+          <p class="page-subtitle">Default-deny RBAC/ABAC evaluation where explicit deny bindings and organization guardrails always take precedence.</p>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <span class="tab active">Memberships & Bindings</span>
+        <span class="tab">Guardrails</span>
+      </div>
+
       <div class="card">
-        <h2>Tenant Memberships</h2>
+        <h2>Assign OIDC Principal Role</h2>
+        <form style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end; margin-top:0.65rem;" @submit=${(e) => this._saveMembership(e)}>
+          <div class="form-row" style="margin:0; min-width:220px;">
+            <label>OIDC Issuer</label>
+            <input class="input" required .value=${this._state.memIssuer} @input=${(e) => this.setState({ memIssuer: e.target.value })} />
+          </div>
+          <div class="form-row" style="margin:0;">
+            <label>Subject (sub)</label>
+            <input class="input" required placeholder="svc-harness-worker" .value=${this._state.memSubject} @input=${(e) => this.setState({ memSubject: e.target.value })} />
+          </div>
+          <div class="form-row" style="margin:0;">
+            <label>Built-in Role</label>
+            <select class="input" @change=${(e) => this.setState({ memRole: e.target.value })}>
+              <option value="credential_consumer">credential_consumer</option>
+              <option value="secret_manager">secret_manager</option>
+              <option value="metadata_reader">metadata_reader</option>
+              <option value="auditor">auditor</option>
+              <option value="security_admin">security_admin</option>
+              <option value="connector_admin">connector_admin</option>
+              <option value="org_owner">org_owner</option>
+            </select>
+          </div>
+          <button class="btn btn-primary" type="submit">Assign Role</button>
+        </form>
+      </div>
+
+      <div class="table-wrap">
+        <div style="padding:0.85rem 0.9rem; border-bottom:1px solid var(--border-subtle); font-weight:600; font-size:0.88rem;">
+          Tenant Memberships (${memberships.length})
+        </div>
         <table class="table">
-          <thead><tr><th>Principal ID</th><th>Built-in Role</th><th>Active</th></tr></thead>
+          <thead><tr><th>Principal ID</th><th>Built-in Role</th><th>Status</th></tr></thead>
           <tbody>
             ${memberships.map(
               (m) => html`
                 <tr>
-                  <td class="mono">${m.principal_id}</td>
-                  <td><span class="badge">${m.role}</span></td>
-                  <td>${m.active ? 'Yes' : 'No'}</td>
+                  <td class="mono muted">${m.principal_id}</td>
+                  <td><span class="badge badge-info">${m.role}</span></td>
+                  <td><span class="badge ${m.active ? 'badge-success' : 'badge-danger'}">${m.active ? 'active' : 'disabled'}</span></td>
                 </tr>
               `,
             )}
           </tbody>
         </table>
       </div>
+
       <div class="card">
-        <h2>Explicit Policy Bindings (Deny overrides Allow)</h2>
+        <h2>Add Explicit Allow / Deny Binding</h2>
+        <form style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end; margin-top:0.65rem;" @submit=${(e) => this._saveBinding(e)}>
+          <div class="form-row" style="margin:0; min-width:240px;">
+            <label>Principal</label>
+            <select class="input" @change=${(e) => this.setState({ bindPrincipalId: e.target.value })}>
+              ${memberships.map((m) => html`<option value=${m.principal_id} ?selected=${m.principal_id === this._state.bindPrincipalId}>${m.principal_id} (${m.role})</option>`)}
+            </select>
+          </div>
+          <div class="form-row" style="margin:0;">
+            <label>Effect</label>
+            <select class="input" @change=${(e) => this.setState({ bindEffect: e.target.value })}>
+              <option value="deny">deny</option>
+              <option value="allow">allow</option>
+            </select>
+          </div>
+          <div class="form-row" style="margin:0;">
+            <label>Permission</label>
+            <select class="input" @change=${(e) => this.setState({ bindAction: e.target.value })}>
+              <option value="secret.payload.access">secret.payload.access</option>
+              <option value="credential.use">credential.use</option>
+              <option value="secret.version.destroy">secret.version.destroy</option>
+              <option value="policy.delegate">policy.delegate</option>
+              <option value="audit.read">audit.read</option>
+            </select>
+          </div>
+          <button class="btn btn-primary" type="submit">Add Binding</button>
+        </form>
+      </div>
+
+      <div class="table-wrap">
+        <div style="padding:0.85rem 0.9rem; border-bottom:1px solid var(--border-subtle); font-weight:600; font-size:0.88rem;">
+          Explicit Policy Bindings (${bindings.length})
+        </div>
         <table class="table">
           <thead><tr><th>Binding ID</th><th>Effect</th><th>Actions</th><th>Rev</th></tr></thead>
           <tbody>
             ${bindings.map(
               (b) => html`
                 <tr>
-                  <td class="mono">${b.binding_id}</td>
+                  <td class="mono muted">${b.binding_id}</td>
                   <td><span class="badge ${b.effect === 'allow' ? 'badge-success' : 'badge-danger'}">${b.effect}</span></td>
                   <td class="mono">${(b.actions || []).join(', ')}</td>
                   <td>r${b.revision}</td>
@@ -328,7 +674,7 @@ class PoliciesPage extends BaseComponent {
 class AuditPage extends BaseComponent {
   constructor() {
     super();
-    this._state = { loading: false, events: [] };
+    this._state = { loading: false, events: [], verification: null };
   }
 
   connectedCallback() {
@@ -348,8 +694,11 @@ class AuditPage extends BaseComponent {
     if (!orgId) return;
     this.setState({ loading: true });
     try {
-      const res = await api.listAudit(orgId, this.signal);
-      this.setState({ loading: false, events: res.items || [] });
+      const [res, verification] = await Promise.all([
+        api.listAudit(orgId, this.signal),
+        api.verifyAuditChain(orgId, this.signal).catch(() => null),
+      ]);
+      this.setState({ loading: false, events: res.items || [], verification });
     } catch (err) {
       if (err.name === 'AbortError') return;
       appStore.toast(err.message, 'error');
@@ -357,26 +706,81 @@ class AuditPage extends BaseComponent {
     }
   }
 
+  async _signCheckpoint() {
+    const orgId = appStore.state.orgId;
+    if (!orgId) return;
+    try {
+      const cp = await api.createAuditCheckpoint(orgId);
+      appStore.toast(`Signed checkpoint created (${cp.event_count} events)`, 'success');
+      this._load();
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _exportSiem() {
+    const orgId = appStore.state.orgId;
+    if (!orgId) return;
+    try {
+      const bundle = await api.exportAuditSiem(orgId);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `audit-siem-${orgId.slice(0, 8)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      appStore.toast(`Exported ${bundle.event_count} audit events for SIEM`, 'success');
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
   template() {
-    const { events, loading } = this._state;
+    const { events, verification, loading } = this._state;
     return html`
-      <div class="page-header"><h1>Durable Audit Trail (Hash-Chained)</h1></div>
-      <div class="card">
-        ${loading ? html`<div role="status" class="muted">Loading audit events…</div>` : ''}
+      <div class="page-header">
+        <div>
+          <h1>Audit Trail</h1>
+          <p class="page-subtitle">Durable SHA-256 hash-chained admission log. Sensitive operations fail closed if audit persistence is unavailable.</p>
+        </div>
+        <div style="display:flex; gap:0.5rem; align-items:center;">
+          ${verification
+            ? html`
+                <span class="badge ${verification.valid ? 'badge-success' : 'badge-danger'}">
+                  <span class="status-dot ${verification.valid ? '' : 'danger'}"></span>
+                  ${verification.valid
+                    ? `Chain verified · ${verification.checked_events} events`
+                    : `Chain broken at ${verification.broken_at}`}
+                </span>
+              `
+            : html`<span class="badge badge-success">${events.length} events</span>`}
+          <button class="btn" @click=${() => this._signCheckpoint()}>Sign Checkpoint</button>
+          <button class="btn" @click=${() => this._exportSiem()}>Export SIEM</button>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <span class="tab active">Admission Log</span>
+        <span class="tab">Integrity Chain</span>
+      </div>
+
+      <div class="table-wrap">
+        ${loading ? html`<div role="status" class="muted" style="padding:1rem;">Loading audit events…</div>` : ''}
         <table class="table">
           <thead>
-            <tr><th>Time</th><th>Action</th><th>Decision</th><th>Outcome</th><th>Actor</th><th>Hash</th></tr>
+            <tr><th>Timestamp</th><th>Action</th><th>Decision</th><th>Outcome</th><th>Actor</th><th>Chain Hash</th></tr>
           </thead>
           <tbody>
             ${events.map(
               (ev) => html`
                 <tr>
-                  <td class="mono">${ev.occurred_at}</td>
-                  <td class="mono">${ev.action}</td>
+                  <td class="mono muted">${ev.occurred_at}</td>
+                  <td class="mono"><strong>${ev.action}</strong></td>
                   <td><span class="badge ${ev.decision === 'allow' ? 'badge-success' : 'badge-danger'}">${ev.decision}</span></td>
-                  <td>${ev.outcome} (${ev.reason_code})</td>
-                  <td class="mono">${ev.actor_id}</td>
-                  <td class="mono">${(ev.event_hash || '').slice(0, 12)}…</td>
+                  <td>${ev.outcome} <span class="muted">(${ev.reason_code})</span></td>
+                  <td class="mono muted">${ev.actor_id}</td>
+                  <td class="mono muted">${(ev.event_hash || '').slice(0, 14)}…</td>
                 </tr>
               `,
             )}
@@ -432,29 +836,58 @@ class SystemPage extends BaseComponent {
     }
   }
 
+  async _rotateKek() {
+    const orgId = appStore.state.orgId;
+    if (!orgId) return;
+    try {
+      const res = await api.rotateTenantKek(orgId);
+      appStore.toast(`Tenant KEK rotated (${res.rewrapped_versions} envelopes re-wrapped)`, 'success');
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
   template() {
     const { seal } = this._state;
+    const isReady = seal?.state === 'ready';
     return html`
-      <div class="page-header"><h1>Seal & KMS Controls</h1></div>
+      <div class="page-header">
+        <div>
+          <h1>Seal & KMS Controls</h1>
+          <p class="page-subtitle">Monotonic security epoch, emergency data-plane lock, tenant KEK rotation, and external KMS health verification.</p>
+        </div>
+      </div>
+
       <div class="card">
         <h2>Cluster Security State</h2>
         ${seal
           ? html`
-              <p>
-                Status: <span class="badge ${seal.state === 'ready' ? 'badge-success' : 'badge-danger'}">${seal.state}</span>
-                &nbsp;|&nbsp; Security Epoch: <strong>${seal.security_epoch}</strong>
-                &nbsp;|&nbsp; Last reason: <em>${seal.reason}</em>
-              </p>
+              <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin:0.75rem 0 1.25rem;">
+                <span class="badge ${isReady ? 'badge-success' : 'badge-danger'}">
+                  <span class="status-dot ${isReady ? '' : 'danger'}"></span>
+                  ${seal.state}
+                </span>
+                <span class="muted">Security Epoch: <strong style="color:var(--text-primary);">${seal.security_epoch}</strong></span>
+                <span class="muted">Reason: <em style="color:var(--text-primary);">${seal.reason}</em></span>
+              </div>
             `
           : html`<p class="muted">Loading status…</p>`}
-        <div class="form-row" style="max-width: 420px; margin-top: 1rem;">
+        <div class="form-row" style="max-width: 440px;">
           <label>Audit Reason</label>
           <input class="input" .value=${this._state.reason} @input=${(e) => this.setState({ reason: e.target.value })} placeholder="Incident ticket or maintenance reason" />
         </div>
-        <div style="display:flex; gap:0.75rem;">
+        <div style="display:flex; gap:0.65rem;">
           <button class="btn btn-danger" @click=${() => this._lock()}>Emergency Lock</button>
           <button class="btn btn-primary" @click=${() => this._unseal()}>Unseal / Resume</button>
         </div>
+      </div>
+
+      <div class="card">
+        <h2>Tenant Key Encryption Key (KEK) Rotation</h2>
+        <p class="muted" style="margin:0 0 1rem; font-size:0.82rem;">
+          Re-wrap all active secret version DEKs under the current tenant KEK via KMS without exposing or modifying plaintext.
+        </p>
+        <button class="btn" @click=${() => this._rotateKek()}>Rotate Tenant KEK & Re-wrap DEKs</button>
       </div>
     `;
   }
