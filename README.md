@@ -28,4 +28,4 @@ cargo build -p sm-api-wasi --target wasm32-wasip3 --profile wasi-release
 cargo build -p sm-admin-wasi --target wasm32-wasip3 --profile wasi-release
 ```
 
-See [deploy/proxy-cookbook.md](deploy/proxy-cookbook.md) for PostgreSQL RLS role setup, reverse-proxy routing, and `wasmtime serve` flags.
+See [docs/README.md](docs/README.md) for full operator/user guides with live screenshots, and [deploy/proxy-cookbook.md](deploy/proxy-cookbook.md) for PostgreSQL RLS role setup, reverse-proxy routing, and `wasmtime serve` flags.

@@ -2,6 +2,7 @@
 /dist/
 /front/admin/node_modules/
 /front/admin/dist/
+/front/admin/test-results/
 .env
 *.log
 .DS_Store
