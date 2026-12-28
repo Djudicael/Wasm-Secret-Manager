@@ -1748,6 +1748,7 @@ dependencies = [
  "uuid",
  "wasi-pg-client",
  "wasip3",
+ "zeroize",
 ]
 
 [[package]]
@@ -1761,6 +1762,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "signature",
  "sm-core",
  "sm-wasi-http",
@@ -1768,6 +1770,21 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "sm-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sm-core",
+ "sm-sdk",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1791,6 +1808,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "hmac",
+ "jiff",
  "reqwest",
  "serde",
  "serde_json",

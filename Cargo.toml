@@ -11,6 +11,7 @@ members = [
     "crates/sm-admin-wasi",
     "crates/sm-migrate",
     "crates/sm-dev",
+    "crates/sm-cli",
     "tests/integration",
 ]
 default-members = [
