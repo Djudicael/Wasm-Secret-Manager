@@ -113,6 +113,54 @@ impl LeaseRepo {
         Self::map_engine(&row)
     }
 
+    pub async fn list_engines(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<EngineConfig>, SmError> {
+        let oid = org_id.as_uuid();
+        let sql = format!(
+            "SELECT {ENGINE_COLS} FROM engine_configs WHERE organization_id = $1 ORDER BY created_at DESC"
+        );
+        let res = conn
+            .query_params(&sql, &[&oid])
+            .await
+            .map_err(mapper::pg_err)?;
+        res.into_rows().iter().map(Self::map_engine).collect()
+    }
+
+    pub async fn list_roles(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<EngineRole>, SmError> {
+        let oid = org_id.as_uuid();
+        let sql = format!(
+            "SELECT {ROLE_COLS} FROM engine_roles WHERE organization_id = $1 ORDER BY created_at DESC"
+        );
+        let res = conn
+            .query_params(&sql, &[&oid])
+            .await
+            .map_err(mapper::pg_err)?;
+        res.into_rows().iter().map(Self::map_role).collect()
+    }
+
+    pub async fn list_expired_active_leases(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<Lease>, SmError> {
+        let oid = org_id.as_uuid();
+        let sql = format!(
+            "SELECT {LEASE_COLS} FROM leases WHERE organization_id = $1 AND state IN ('active', 'issuing') AND expires_at <= NOW() ORDER BY expires_at ASC LIMIT 50"
+        );
+        let res = conn
+            .query_params(&sql, &[&oid])
+            .await
+            .map_err(mapper::pg_err)?;
+        res.into_rows().iter().map(Self::map_lease).collect()
+    }
+
     pub async fn find_engine(
         &self,
         conn: &mut Connection,

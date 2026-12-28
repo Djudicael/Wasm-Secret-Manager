@@ -12,8 +12,10 @@ use serde::Deserialize;
 use serde_json::json;
 use sm_core::validation::{validate_alias_name, validate_secret_name};
 use sm_core::*;
-use sm_crypto::{EncryptedEnvelope, EnvelopeAad, SecretBytes, decrypt_secret, encrypt_secret};
-use sm_repository::{OrgRepo, SecretRepo, with_tenant_tx};
+use sm_crypto::{
+    EncryptedEnvelope, EnvelopeAad, SecretBytes, compute_keyed_mac, decrypt_secret, encrypt_secret,
+};
+use sm_repository::{IdempotencyRepo, OrgRepo, SecretRepo, with_tenant_tx};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -153,7 +155,7 @@ async fn create_secret(
     let mut conn = state.connect().await?;
 
     let secret = with_tenant_tx!(conn, org_id, {
-        authorize_in_org(
+        let ctx = authorize_in_org(
             &mut conn,
             &caller,
             org_id,
@@ -166,7 +168,43 @@ async fn create_secret(
             None,
         )
         .await?;
-        SecretRepo
+
+        // Idempotency-Key deduplication (`[REQ DB-02]`)
+        let idem_mac = compute_keyed_mac(
+            org_id.as_uuid().as_bytes(),
+            "secret.create",
+            format!("{project_id}|{env_id}|{}|{}", req.name, req.payload_type).as_bytes(),
+        );
+        if let Some(ref key) = caller.idempotency_key
+            && let Some(existing) = IdempotencyRepo
+                .find(
+                    &mut conn,
+                    org_id,
+                    key,
+                    ctx.principal.principal_id,
+                    "secret.create",
+                )
+                .await?
+        {
+            if existing.request_mac != idem_mac {
+                return Err(SmError::Conflict(
+                    "Idempotency-Key reused with different request parameters".into(),
+                ));
+            }
+            let cached: Secret = serde_json::from_value(existing.response_body)
+                .map_err(|_| SmError::Internal("corrupt idempotency record".into()))?;
+            return Ok(cached);
+        }
+
+        // Enforce organization max_secrets quota (`429 QuotaExceeded`)
+        let current_count = OrgRepo.count_secrets(&mut conn, org_id).await?;
+        if current_count >= i64::from(ctx.organization.max_secrets) {
+            return Err(SmError::QuotaExceeded(
+                "organization max_secrets quota exceeded".into(),
+            ));
+        }
+
+        let created = SecretRepo
             .create_secret(
                 &mut conn,
                 org_id,
@@ -177,7 +215,27 @@ async fn create_secret(
                 req.payload_type.trim(),
                 &req.labels,
             )
-            .await
+            .await?;
+
+        if let Some(ref key) = caller.idempotency_key
+            && let Ok(val) = serde_json::to_value(&created)
+        {
+            let _ = IdempotencyRepo
+                .save(
+                    &mut conn,
+                    org_id,
+                    key,
+                    ctx.principal.principal_id,
+                    "secret.create",
+                    "/secrets",
+                    &idem_mac,
+                    201,
+                    &val,
+                )
+                .await;
+        }
+
+        Ok(created)
     })?;
 
     Ok((StatusCode::CREATED, Json(secret)))

@@ -16,6 +16,7 @@ use sm_repository::{AuditRepo, Connection, IamRepo, OrgRepo, RunGrantRepo, Syste
 pub struct AuthenticatedCaller {
     pub identity: VerifiedIdentity,
     pub request_id: String,
+    pub idempotency_key: Option<String>,
 }
 
 impl FromRequestParts<AppState> for AuthenticatedCaller {
@@ -56,6 +57,14 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
                 )
             })?;
 
+        let idempotency_key = parts
+            .headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(ToOwned::to_owned);
+
         let identity = state
             .oidc
             .verify_access_token(token)
@@ -65,6 +74,7 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
         Ok(Self {
             identity,
             request_id,
+            idempotency_key,
         })
     }
 }

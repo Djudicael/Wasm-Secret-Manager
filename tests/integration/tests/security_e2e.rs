@@ -779,6 +779,228 @@ async fn end_to_end_rls_crypto_broker_seal_and_audit() {
             "revoked dynamic PostgreSQL role must not be able to connect"
         );
     }
+
+    // 11. Enterprise Phase 5: Idempotency-Key, Quotas (429), KEK Rotation + Re-wrap,
+    //     Rotation Job Execution, Two-Person Approvals (no self-approval), and Signed SIEM Checkpoint
+    {
+        // 11a. Idempotency-Key deduplication & conflict detection
+        let mut req1 = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/v1/organizations/{org_a_id}/projects/{proj_id}/environments/{env_id}/secrets"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "idem-secret-001")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "name": "IDEM_SECRET", "payload_type": "opaque" }))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let r1 = app.clone().oneshot(req1).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::CREATED);
+        let s1: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), 65536).await.unwrap())
+                .unwrap();
+
+        // Replay with identical key + body -> returns exact same secret_id
+        req1 = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/v1/organizations/{org_a_id}/projects/{proj_id}/environments/{env_id}/secrets"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "idem-secret-001")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "name": "IDEM_SECRET", "payload_type": "opaque" }))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let r2 = app.clone().oneshot(req1).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::CREATED);
+        let s2: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r2.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(s1["secret_id"], s2["secret_id"]);
+
+        // Replay with same key + DIFFERENT body -> 409 Conflict
+        let req_mismatch = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/v1/organizations/{org_a_id}/projects/{proj_id}/environments/{env_id}/secrets"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "idem-secret-001")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "name": "DIFFERENT_NAME", "payload_type": "opaque" }))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let r3 = app.clone().oneshot(req_mismatch).await.unwrap();
+        assert_eq!(r3.status(), StatusCode::CONFLICT);
+
+        // 11b. Tenant quota enforcement (set max_secrets = 2 -> next secret returns 429)
+        let (st, _, _) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/v1/organizations/{org_a_id}"),
+            Some(&alice_token),
+            Some(json!({ "max_secrets": 2 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/v1/organizations/{org_a_id}/projects/{proj_id}/environments/{env_id}/secrets"
+            ),
+            Some(&alice_token),
+            Some(json!({ "name": "QUOTA_EXCEEDED_SECRET" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+        // 11c. KEK rotation & DEK re-wrap (secret remains decryptable!)
+        let (st, _, rot_kek) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/keys/rotate"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rot_kek: {rot_kek}");
+        assert!(rot_kek["rewrapped_versions"].as_u64().unwrap() >= 1);
+
+        let (st, _, reveal_after_rewrap) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/v1/organizations/{org_a_id}/secrets/{secret_id}/versions/{version_id}/access"
+            ),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let dec = String::from_utf8(
+            BASE64
+                .decode(reveal_after_rewrap["payload_base64"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dec, canary);
+
+        // 11d. Rotation job orchestration (schedule -> advance -> completed with new version!)
+        let (st, _, rjob) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/secrets/{secret_id}/rotate"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let job_id = rjob["job_id"].as_str().unwrap();
+
+        let (st, _, done_job) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/rotation-jobs/{job_id}/advance"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "done_job: {done_job}");
+        assert_eq!(done_job["state"], "completed");
+        assert!(done_job["target_version_id"].as_str().is_some());
+
+        // 11e. Two-person approval workflow (self-approval forbidden, second principal approves)
+        let (st, _, appr) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/approvals"),
+            Some(&alice_token),
+            Some(json!({
+                "action": "secret.payload.access",
+                "resource_id": secret_id,
+                "reason": "incident response"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let approval_id = appr["approval_id"].as_str().unwrap();
+
+        // Alice attempting self-approval MUST be rejected (403)
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/approvals/{approval_id}/approve"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Add Bob as security_admin in Org A -> Bob approves -> 200 OK
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/v1/organizations/{org_a_id}/memberships"),
+            Some(&alice_token),
+            Some(json!({
+                "issuer": "https://oidc.test.local",
+                "subject": "bob-sub",
+                "role": "security_admin",
+                "active": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, approved) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/approvals/{approval_id}/approve"),
+            Some(&bob_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(approved["state"], "approved");
+
+        // 11f. Signed audit checkpoint + SIEM export + chain verify
+        let (st, _, cp) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/audit-events/checkpoint"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert!(!cp["checkpoint_signature"].as_str().unwrap().is_empty());
+
+        let (st, _, siem) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/organizations/{org_a_id}/audit-events/export"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(siem["schema"], "sm-siem-export/v1");
+        assert!(
+            siem["latest_checkpoint"]["checkpoint_id"]
+                .as_str()
+                .is_some()
+        );
+    }
 }
 
 #[tokio::test]

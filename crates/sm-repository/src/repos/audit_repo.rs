@@ -143,4 +143,21 @@ impl AuditRepo {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((items, total))
     }
+
+    pub async fn list_events_chronological(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        limit: i64,
+    ) -> Result<Vec<AuditEvent>, SmError> {
+        let oid = org_id.as_uuid();
+        let sql = format!(
+            "SELECT {AUDIT_COLS} FROM audit_events WHERE organization_id = $1 ORDER BY occurred_at ASC, event_id ASC LIMIT $2"
+        );
+        let res = conn
+            .query_params(&sql, &[&oid, &limit])
+            .await
+            .map_err(mapper::pg_err)?;
+        res.into_rows().iter().map(Self::map_row).collect()
+    }
 }

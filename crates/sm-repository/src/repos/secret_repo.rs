@@ -480,4 +480,112 @@ impl SecretRepo {
             .ok_or_else(|| SmError::Internal("rotation job insert returned no row".into()))?;
         Self::map_rotation(&row)
     }
+
+    pub async fn list_rotation_jobs(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<RotationJob>, SmError> {
+        let oid = org_id.as_uuid();
+        let sql = format!(
+            "SELECT {ROTATION_COLS} FROM rotation_jobs WHERE organization_id = $1 ORDER BY created_at DESC LIMIT 50"
+        );
+        let res = conn
+            .query_params(&sql, &[&oid])
+            .await
+            .map_err(mapper::pg_err)?;
+        res.into_rows().iter().map(Self::map_rotation).collect()
+    }
+
+    pub async fn find_rotation_job(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        job_id: RotationJobId,
+    ) -> Result<Option<RotationJob>, SmError> {
+        let oid = org_id.as_uuid();
+        let jid = job_id.as_uuid();
+        let sql = format!(
+            "SELECT {ROTATION_COLS} FROM rotation_jobs WHERE organization_id = $1 AND job_id = $2"
+        );
+        let row = conn
+            .query_one_params(&sql, &[&oid, &jid])
+            .await
+            .map_err(mapper::pg_err)?;
+        row.as_ref().map(Self::map_rotation).transpose()
+    }
+
+    pub async fn update_rotation_job(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        job_id: RotationJobId,
+        new_state: &str,
+        target_version_id: Option<VersionId>,
+    ) -> Result<RotationJob, SmError> {
+        let oid = org_id.as_uuid();
+        let jid = job_id.as_uuid();
+        let vid = target_version_id.map(|v| v.as_uuid());
+        let sql = format!(
+            "UPDATE rotation_jobs SET state = $3, target_version_id = COALESCE($4, target_version_id), attempt_count = attempt_count + 1, updated_at = NOW() \
+             WHERE organization_id = $1 AND job_id = $2 RETURNING {ROTATION_COLS}"
+        );
+        let row = conn
+            .query_one_params(&sql, &[&oid, &jid, &new_state, &vid])
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::NotFound("rotation job not found".into()))?;
+        Self::map_rotation(&row)
+    }
+
+    /// List all non-destroyed encrypted envelopes in an organization for KEK re-wrap.
+    pub async fn list_envelopes_for_rewrap(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<(SecretId, VersionId, String, Vec<u8>)>, SmError> {
+        let oid = org_id.as_uuid();
+        let res = conn
+            .query_params(
+                "SELECT v.secret_id, v.version_id, s.payload_type, v.envelope \
+                 FROM secret_versions v \
+                 INNER JOIN secrets s ON s.organization_id = v.organization_id AND s.secret_id = v.secret_id \
+                 WHERE v.organization_id = $1 AND v.state <> 'destroyed' AND v.envelope IS NOT NULL",
+                &[&oid],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+        let mut out = Vec::new();
+        for row in res.into_rows() {
+            out.push((
+                SecretId::from_uuid(mapper::uuid(&row, 0)?),
+                VersionId::from_uuid(mapper::uuid(&row, 1)?),
+                mapper::string(&row, 2)?,
+                mapper::bytes(&row, 3)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn update_version_envelope(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        secret_id: SecretId,
+        version_id: VersionId,
+        envelope: &[u8],
+        kek_version: &str,
+    ) -> Result<(), SmError> {
+        let oid = org_id.as_uuid();
+        let sid = secret_id.as_uuid();
+        let vid = version_id.as_uuid();
+        conn.execute_params(
+            "UPDATE secret_versions SET envelope = $4, kek_version = $5, updated_at = NOW() \
+             WHERE organization_id = $1 AND secret_id = $2 AND version_id = $3 AND state <> 'destroyed'",
+            &[&oid, &sid, &vid, &envelope, &kek_version],
+        )
+        .await
+        .map_err(mapper::pg_err)?;
+        Ok(())
+    }
 }

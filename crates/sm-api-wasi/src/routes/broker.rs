@@ -22,8 +22,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use sm_core::*;
-use sm_crypto::{EncryptedEnvelope, EnvelopeAad, SecretBytes, decrypt_secret};
-use sm_repository::{LeaseRepo, RunGrantRepo, SecretRepo, with_tenant_tx};
+use sm_crypto::{EncryptedEnvelope, EnvelopeAad, compute_keyed_mac, decrypt_secret};
+use sm_repository::{IdempotencyRepo, LeaseRepo, RunGrantRepo, SecretRepo, with_tenant_tx};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use url::Url;
@@ -80,6 +80,12 @@ struct CredentialUseRequest {
     /// Optional target URL (must match the engine's `allowed_destinations` origin allowlist).
     #[serde(default)]
     target_url: Option<String>,
+    /// Optional HTTP method (`GET`, `POST`, `PUT`), validated against engine `allowed_methods` (default `["GET"]`).
+    #[serde(default)]
+    method: Option<String>,
+    /// Optional JSON request body for `POST`/`PUT` typed connector calls.
+    #[serde(default)]
+    body: Option<serde_json::Value>,
     #[serde(default)]
     parameters: serde_json::Value,
 }
@@ -151,6 +157,33 @@ async fn create_run_grant(
         )
         .await?;
 
+        // Idempotency-Key deduplication (`[REQ DB-02]`)
+        let idem_mac = compute_keyed_mac(
+            org_id.as_uuid().as_bytes(),
+            "run_grant.create",
+            format!("{}|{:?}|{}", req.actor_id, req.approved_tools, req.max_uses).as_bytes(),
+        );
+        if let Some(ref key) = caller.idempotency_key
+            && let Some(existing) = IdempotencyRepo
+                .find(
+                    &mut conn,
+                    org_id,
+                    key,
+                    ctx.principal.principal_id,
+                    "run_grant.create",
+                )
+                .await?
+        {
+            if existing.request_mac != idem_mac {
+                return Err(SmError::Conflict(
+                    "Idempotency-Key reused with different run grant parameters".into(),
+                ));
+            }
+            let cached: RunGrant = serde_json::from_value(existing.response_body)
+                .map_err(|_| SmError::Internal("corrupt idempotency record".into()))?;
+            return Ok(cached);
+        }
+
         let capped_ttl = req
             .ttl_seconds
             .min(i64::from(ctx.organization.max_lease_ttl_seconds));
@@ -186,7 +219,7 @@ async fn create_run_grant(
             }
         }
 
-        RunGrantRepo
+        let created = RunGrantRepo
             .create_grant(
                 &mut conn,
                 org_id,
@@ -199,7 +232,27 @@ async fn create_run_grant(
                 req.max_uses,
                 expires_at,
             )
-            .await
+            .await?;
+
+        if let Some(ref key) = caller.idempotency_key
+            && let Ok(val) = serde_json::to_value(&created)
+        {
+            let _ = IdempotencyRepo
+                .save(
+                    &mut conn,
+                    org_id,
+                    key,
+                    ctx.principal.principal_id,
+                    "run_grant.create",
+                    "/run-grants",
+                    &idem_mac,
+                    201,
+                    &val,
+                )
+                .await;
+        }
+
+        Ok(created)
     })?;
 
     Ok((StatusCode::CREATED, Json(grant)))
@@ -303,30 +356,84 @@ fn filter_response_payload(
     scrub(filtered)
 }
 
+fn resolve_connector_auth_header(
+    config_metadata: &serde_json::Value,
+    secret_str: &str,
+) -> Result<(String, String), SmError> {
+    let mode = config_metadata
+        .get("auth_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bearer");
+    match mode {
+        "bearer" => Ok(("Authorization".to_string(), format!("Bearer {secret_str}"))),
+        "x-api-key" => Ok(("X-API-Key".to_string(), secret_str.to_string())),
+        "header" => {
+            let name = config_metadata
+                .get("auth_header_name")
+                .and_then(|v| v.as_str())
+                .filter(|h| !h.trim().is_empty() && h.len() <= 64)
+                .ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "engine auth_header_name is required for header mode".into(),
+                    )
+                })?;
+            Ok((name.to_string(), secret_str.to_string()))
+        }
+        _ => Err(SmError::InvalidInput("unsupported engine auth_mode".into())),
+    }
+}
+
+fn validate_connector_method(
+    requested: Option<&str>,
+    config_metadata: &serde_json::Value,
+) -> Result<String, SmError> {
+    let method = requested.unwrap_or("GET").trim().to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT") {
+        return Err(SmError::Forbidden(
+            "HTTP method not supported by typed connector".into(),
+        ));
+    }
+    let allowed: Vec<String> = config_metadata
+        .get("allowed_methods")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| vec!["GET".to_string()]);
+    if !allowed.iter().any(|m| m.eq_ignore_ascii_case(&method)) {
+        return Err(SmError::Forbidden(format!(
+            "HTTP method {method} not permitted by engine policy"
+        )));
+    }
+    Ok(method)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn execute_http_connector_call(
+    method: &str,
     target_url: &str,
-    bearer_secret: &SecretBytes,
+    auth_header: (&str, &str),
+    body: Option<&serde_json::Value>,
 ) -> Result<(u16, Vec<u8>), SmError> {
-    let token = std::str::from_utf8(bearer_secret.expose()).map_err(|_| {
-        SmError::InvalidInput("bound secret is not valid UTF-8 for HTTP Bearer".into())
-    })?;
     let client = reqwest::Client::builder()
         .timeout(CONNECTOR_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| SmError::Unavailable(format!("connector client error: {e}")))?;
 
-    let resp = client
-        .get(target_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "typed HTTP connector upstream call failed");
-            SmError::ProviderUncertain("upstream connector request failed".into())
-        })?;
+    let req_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| SmError::InvalidInput("invalid HTTP method".into()))?;
+    let mut builder = client
+        .request(req_method, target_url)
+        .header(auth_header.0, auth_header.1)
+        .header("Accept", "application/json");
+    if let Some(json_body) = body
+        && matches!(method, "POST" | "PUT")
+    {
+        builder = builder.json(json_body);
+    }
+
+    let resp = builder.send().await.map_err(|e| {
+        tracing::warn!(error = %e, "typed HTTP connector upstream call failed");
+        SmError::ProviderUncertain("upstream connector request failed".into())
+    })?;
 
     let status = resp.status().as_u16();
     let bytes = resp
@@ -343,17 +450,31 @@ async fn execute_http_connector_call(
 
 #[cfg(target_arch = "wasm32")]
 async fn execute_http_connector_call(
+    method: &str,
     target_url: &str,
-    bearer_secret: &SecretBytes,
+    auth_header: (&str, &str),
+    body: Option<&serde_json::Value>,
 ) -> Result<(u16, Vec<u8>), SmError> {
-    let token = std::str::from_utf8(bearer_secret.expose()).map_err(|_| {
-        SmError::InvalidInput("bound secret is not valid UTF-8 for HTTP Bearer".into())
-    })?;
-    let req = sm_wasi_http::Request::get(target_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .body(sm_wasi_http::Body::empty())
-        .map_err(|e| SmError::InvalidInput(format!("connector request build failed: {e}")))?;
+    let mut builder = sm_wasi_http::Request::builder()
+        .method(method)
+        .uri(target_url)
+        .header(auth_header.0, auth_header.1)
+        .header("Accept", "application/json");
+
+    let req = if let Some(json_body) = body
+        && matches!(method, "POST" | "PUT")
+    {
+        let payload = serde_json::to_vec(json_body)
+            .map_err(|e| SmError::InvalidInput(format!("encode connector body: {e}")))?;
+        builder = builder.header("Content-Type", "application/json");
+        builder
+            .body(sm_wasi_http::Body::from(payload))
+            .map_err(|e| SmError::InvalidInput(format!("connector request build failed: {e}")))?
+    } else {
+        builder
+            .body(sm_wasi_http::Body::empty())
+            .map_err(|e| SmError::InvalidInput(format!("connector request build failed: {e}")))?
+    };
 
     let resp = sm_wasi_http::send_with_timeout(req, CONNECTOR_TIMEOUT)
         .await
@@ -445,12 +566,13 @@ async fn execute_credential_use(
             None => None,
         };
 
-        // Validate destination BEFORE consuming budget or decrypting secret
+        // Validate destination and HTTP method BEFORE consuming budget or decrypting secret
         if let Some(ref eng) = engine_opt {
             let target = req.target_url.as_deref().ok_or_else(|| {
                 SmError::InvalidInput("target_url is required when engine_name is set".into())
             })?;
             validate_connector_destination(target, &eng.allowed_destinations)?;
+            validate_connector_method(req.method.as_deref(), &eng.config_metadata)?;
         }
 
         let ctx = authorize_in_org(
@@ -499,12 +621,17 @@ async fn execute_credential_use(
     // Phase 2: Perform outbound typed HTTP connector call OUTSIDE the DB transaction
     let (connector_status, connector_output) = if let Some(ref eng) = engine_opt {
         let target = req.target_url.as_deref().unwrap();
-        let (http_status, raw_body) = execute_http_connector_call(target, &secret_bytes).await?;
+        let method = validate_connector_method(req.method.as_deref(), &eng.config_metadata)?;
+        let secret_str = std::str::from_utf8(secret_bytes.expose())
+            .map_err(|_| SmError::InvalidInput("bound secret is not valid UTF-8".into()))?;
+        let (h_name, h_val) = resolve_connector_auth_header(&eng.config_metadata, secret_str)?;
+        let (http_status, raw_body) =
+            execute_http_connector_call(&method, target, (&h_name, &h_val), req.body.as_ref())
+                .await?;
         let allowed_fields: Option<Vec<String>> = eng
             .config_metadata
             .get("allowed_response_fields")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let secret_str = std::str::from_utf8(secret_bytes.expose()).unwrap_or("");
         let filtered = filter_response_payload(&raw_body, secret_str, allowed_fields.as_deref());
         (Some(http_status), Some(filtered))
     } else {

@@ -282,6 +282,8 @@ mod tests {
             max_payload_bytes: 65536,
             max_lease_ttl_seconds: 3600,
             allow_raw_payload_access: allow_raw,
+            max_secrets: 1000,
+            max_active_leases: 200,
             created_at: now,
             updated_at: now,
         }

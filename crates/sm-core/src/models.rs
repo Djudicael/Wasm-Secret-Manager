@@ -49,6 +49,8 @@ pub struct Organization {
     pub max_payload_bytes: i32,
     pub max_lease_ttl_seconds: i32,
     pub allow_raw_payload_access: bool,
+    pub max_secrets: i32,
+    pub max_active_leases: i32,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -503,6 +505,7 @@ pub enum EngineType {
     PostgresReadonly,
     HttpTypedConnector,
     OauthClient,
+    S3Sts,
 }
 
 impl EngineType {
@@ -511,6 +514,7 @@ impl EngineType {
             Self::PostgresReadonly => "postgres_readonly",
             Self::HttpTypedConnector => "http_typed_connector",
             Self::OauthClient => "oauth_client",
+            Self::S3Sts => "s3_sts",
         }
     }
 
@@ -519,6 +523,7 @@ impl EngineType {
             "postgres_readonly" => Some(Self::PostgresReadonly),
             "http_typed_connector" => Some(Self::HttpTypedConnector),
             "oauth_client" => Some(Self::OauthClient),
+            "s3_sts" => Some(Self::S3Sts),
             _ => None,
         }
     }
@@ -775,4 +780,65 @@ pub struct SystemSealStatus {
     pub reason: String,
     pub updated_by: String,
     pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Consumed,
+}
+
+impl ApprovalState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+            Self::Consumed => "consumed",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "expired" => Some(Self::Expired),
+            "consumed" => Some(Self::Consumed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub organization_id: OrganizationId,
+    pub approval_id: ApprovalId,
+    pub requester_id: PrincipalId,
+    pub approver_id: Option<PrincipalId>,
+    pub action: String,
+    pub resource_id: String,
+    pub version_id: Option<VersionId>,
+    pub policy_revision: i64,
+    pub reason: String,
+    pub state: ApprovalState,
+    pub expires_at: Timestamp,
+    pub decided_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditCheckpoint {
+    pub organization_id: OrganizationId,
+    pub checkpoint_id: CheckpointId,
+    pub event_count: i64,
+    pub latest_event_hash: String,
+    pub checkpoint_signature: String,
+    pub created_by: PrincipalId,
+    pub created_at: Timestamp,
 }

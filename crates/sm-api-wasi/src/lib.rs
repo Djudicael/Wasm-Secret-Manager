@@ -43,6 +43,7 @@ pub fn build_router(state: AppState) -> Router {
                 Method::GET,
                 Method::POST,
                 Method::PUT,
+                Method::PATCH,
                 Method::DELETE,
                 Method::OPTIONS,
             ])
@@ -63,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::broker::router())
         .merge(routes::leases::router())
         .merge(routes::audit_system::router())
+        .merge(routes::governance::router())
         .with_state(state)
         .layer(DefaultBodyLimit::max(1024 * 1024)) // 1 MiB global ceiling
         .layer(middleware::from_fn(security_headers_middleware))

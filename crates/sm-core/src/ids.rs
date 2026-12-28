@@ -60,6 +60,8 @@ define_id!(LeaseId);
 define_id!(RunId);
 define_id!(RotationJobId);
 define_id!(AuditEventId);
+define_id!(ApprovalId);
+define_id!(CheckpointId);
 
 /// Verified single-tenant execution context (`[REQ TEN-01]`).
 /// Repositories require this type rather than raw untrusted organization strings.

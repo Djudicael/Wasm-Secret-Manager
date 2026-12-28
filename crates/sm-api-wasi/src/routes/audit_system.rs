@@ -18,6 +18,10 @@ pub fn router() -> Router<AppState> {
             "/v1/organizations/{org}/audit-events",
             get(list_audit_events),
         )
+        .route(
+            "/v1/organizations/{org}/audit-events/verify",
+            get(verify_audit_chain),
+        )
         .route("/v1/system/seal", get(get_seal_status))
         .route("/v1/organizations/{org}/system/lock", post(lock_system))
         .route("/v1/organizations/{org}/system/unseal", post(unseal_system))
@@ -67,6 +71,53 @@ async fn list_audit_events(
     })?;
 
     Ok(Json(json!({ "items": items, "total": total })))
+}
+
+async fn verify_audit_chain(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+
+    let events = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::AuditRead,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo
+            .list_events_chronological(&mut conn, org_id, 500)
+            .await
+    })?;
+
+    let mut valid = true;
+    let mut expected_prev = "genesis".to_string();
+    let mut broken_at: Option<String> = None;
+    for ev in &events {
+        if ev.event_hash.is_empty() || ev.prev_hash != expected_prev {
+            valid = false;
+            broken_at = Some(ev.event_id.to_string());
+            break;
+        }
+        expected_prev = ev.event_hash.clone();
+    }
+
+    Ok(Json(json!({
+        "valid": valid,
+        "checked_events": events.len(),
+        "latest_hash": events.last().map(|e| e.event_hash.as_str()).unwrap_or("genesis"),
+        "broken_at": broken_at,
+    })))
 }
 
 async fn get_seal_status(

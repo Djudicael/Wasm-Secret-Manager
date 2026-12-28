@@ -160,6 +160,53 @@ pub async fn decrypt_secret(
     Ok(SecretBytes::new(plaintext))
 }
 
+/// Re-wrap an existing envelope's DEK under the current active KEK without modifying ciphertext
+/// or exposing plaintext (`Section 6.3`).
+pub async fn rewrap_envelope(
+    kms: &dyn KmsProvider,
+    expected_key_reference: &str,
+    expected_aad: &EnvelopeAad,
+    envelope: &EncryptedEnvelope,
+) -> Result<EncryptedEnvelope, SmError> {
+    if envelope.kek_reference != expected_key_reference {
+        return Err(SmError::CryptoIntegrity(
+            "unauthorized KEK reference during rewrap".into(),
+        ));
+    }
+    let aad_bytes = expected_aad.to_canonical_bytes();
+    let mut dek = kms
+        .unwrap_dek(
+            expected_aad.organization_id,
+            &envelope.kek_reference,
+            &envelope.kek_version,
+            &envelope.wrapped_dek,
+            &aad_bytes,
+        )
+        .await?;
+
+    let wrapped = kms
+        .wrap_dek(
+            expected_aad.organization_id,
+            expected_key_reference,
+            &dek,
+            &aad_bytes,
+        )
+        .await;
+    dek.zeroize();
+    let wrapped = wrapped?;
+
+    Ok(EncryptedEnvelope {
+        format_version: envelope.format_version,
+        algorithm_id: envelope.algorithm_id.clone(),
+        kek_provider_id: wrapped.provider_id,
+        kek_reference: wrapped.key_reference,
+        kek_version: wrapped.key_version,
+        nonce: envelope.nonce.clone(),
+        wrapped_dek: wrapped.wrapped_dek,
+        ciphertext_with_tag: envelope.ciphertext_with_tag.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

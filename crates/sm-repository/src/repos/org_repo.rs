@@ -5,7 +5,7 @@ use crate::mapper;
 use sm_core::*;
 use wasi_pg_client::Row;
 
-const ORG_COLS: &str = "organization_id, slug, display_name, status, security_epoch, policy_revision, max_payload_bytes, max_lease_ttl_seconds, allow_raw_payload_access, created_at, updated_at";
+const ORG_COLS: &str = "organization_id, slug, display_name, status, security_epoch, policy_revision, max_payload_bytes, max_lease_ttl_seconds, allow_raw_payload_access, max_secrets, max_active_leases, created_at, updated_at";
 const PROJ_COLS: &str =
     "organization_id, project_id, slug, display_name, description, created_at, updated_at";
 const ENV_COLS: &str =
@@ -29,8 +29,10 @@ impl OrgRepo {
             max_payload_bytes: mapper::i32_(row, 6)?,
             max_lease_ttl_seconds: mapper::i32_(row, 7)?,
             allow_raw_payload_access: mapper::bool_(row, 8)?,
-            created_at: mapper::ts(row, 9)?,
-            updated_at: mapper::ts(row, 10)?,
+            max_secrets: mapper::i32_(row, 9)?,
+            max_active_leases: mapper::i32_(row, 10)?,
+            created_at: mapper::ts(row, 11)?,
+            updated_at: mapper::ts(row, 12)?,
         })
     }
 
@@ -109,16 +111,138 @@ impl OrgRepo {
         principal_id: PrincipalId,
     ) -> Result<Vec<Organization>, SmError> {
         let pid = principal_id.as_uuid();
-        let sql = "SELECT o.organization_id, o.slug, o.display_name, o.status, o.security_epoch, o.policy_revision, o.max_payload_bytes, o.max_lease_ttl_seconds, o.allow_raw_payload_access, o.created_at, o.updated_at \
-             FROM organizations o \
-             INNER JOIN tenant_memberships m ON m.organization_id = o.organization_id \
-             WHERE m.principal_id = $1 AND m.active = TRUE \
-             ORDER BY o.created_at DESC";
-        let res = conn
-            .query_params(sql, &[&pid])
+        let pid_str = principal_id.to_string();
+        conn.begin().await.map_err(mapper::pg_err)?;
+        let res = async {
+            conn.query_params(
+                "SELECT set_config('app.principal_id', $1, true)",
+                &[&pid_str],
+            )
             .await
             .map_err(mapper::pg_err)?;
-        res.into_rows().iter().map(Self::map_org).collect()
+            let sql = "SELECT o.organization_id, o.slug, o.display_name, o.status, o.security_epoch, o.policy_revision, o.max_payload_bytes, o.max_lease_ttl_seconds, o.allow_raw_payload_access, o.max_secrets, o.max_active_leases, o.created_at, o.updated_at \
+                 FROM organizations o \
+                 INNER JOIN tenant_memberships m ON m.organization_id = o.organization_id \
+                 WHERE m.principal_id = $1 AND m.active = TRUE \
+                 ORDER BY o.created_at DESC";
+            let rows = conn
+                .query_params(sql, &[&pid])
+                .await
+                .map_err(mapper::pg_err)?;
+            rows.into_rows().iter().map(Self::map_org).collect()
+        }
+        .await;
+        match res {
+            Ok(orgs) => {
+                conn.commit().await.map_err(mapper::pg_err)?;
+                Ok(orgs)
+            }
+            Err(e) => {
+                let _ = conn.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_organization(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        display_name: Option<&str>,
+        status: Option<OrgStatus>,
+        allow_raw_payload_access: Option<bool>,
+        max_payload_bytes: Option<i32>,
+        max_lease_ttl_seconds: Option<i32>,
+        max_secrets: Option<i32>,
+        max_active_leases: Option<i32>,
+    ) -> Result<Organization, SmError> {
+        let oid = org_id.as_uuid();
+        let status_str = status.map(|s| s.as_str().to_string());
+        let sql = format!(
+            "UPDATE organizations SET \
+                display_name = COALESCE($2, display_name), \
+                status = COALESCE($3, status), \
+                allow_raw_payload_access = COALESCE($4, allow_raw_payload_access), \
+                max_payload_bytes = COALESCE($5, max_payload_bytes), \
+                max_lease_ttl_seconds = COALESCE($6, max_lease_ttl_seconds), \
+                max_secrets = COALESCE($7, max_secrets), \
+                max_active_leases = COALESCE($8, max_active_leases), \
+                policy_revision = policy_revision + 1, \
+                updated_at = NOW() \
+             WHERE organization_id = $1 RETURNING {ORG_COLS}"
+        );
+        let row = conn
+            .query_one_params(
+                &sql,
+                &[
+                    &oid,
+                    &display_name,
+                    &status_str,
+                    &allow_raw_payload_access,
+                    &max_payload_bytes,
+                    &max_lease_ttl_seconds,
+                    &max_secrets,
+                    &max_active_leases,
+                ],
+            )
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::NotFound("organization not found".into()))?;
+        Self::map_org(&row)
+    }
+
+    pub async fn count_secrets(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<i64, SmError> {
+        let oid = org_id.as_uuid();
+        let row = conn
+            .query_one_params(
+                "SELECT COUNT(*) FROM secrets WHERE organization_id = $1",
+                &[&oid],
+            )
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::Internal("count_secrets failed".into()))?;
+        mapper::i64_(&row, 0)
+    }
+
+    pub async fn count_active_leases(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<i64, SmError> {
+        let oid = org_id.as_uuid();
+        let row = conn
+            .query_one_params(
+                "SELECT COUNT(*) FROM leases WHERE organization_id = $1 AND state IN ('active', 'issuing') AND expires_at > NOW()",
+                &[&oid],
+            )
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::Internal("count_active_leases failed".into()))?;
+        mapper::i64_(&row, 0)
+    }
+
+    pub async fn rotate_tenant_key_ref(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        new_version: &str,
+    ) -> Result<TenantKeyRef, SmError> {
+        let oid = org_id.as_uuid();
+        let sql = format!(
+            "UPDATE tenant_key_refs SET active_key_version = $2, updated_at = NOW() \
+             WHERE organization_id = $1 AND state = 'active' RETURNING {KEY_REF_COLS}"
+        );
+        let row = conn
+            .query_one_params(&sql, &[&oid, &new_version])
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::NotFound("active tenant key ref not found".into()))?;
+        Self::map_key_ref(&row)
     }
 
     pub async fn bump_policy_revision(

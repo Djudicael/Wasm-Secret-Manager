@@ -16,17 +16,25 @@ use serde::Deserialize;
 use serde_json::json;
 use sm_core::validation::validate_slug;
 use sm_core::*;
-use sm_repository::{Connection, LeaseRepo, with_tenant_tx};
+use sm_repository::{Connection, LeaseRepo, OrgRepo, with_tenant_tx};
 use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/v1/organizations/{org}/engines", post(create_engine))
+        .route(
+            "/v1/organizations/{org}/engines",
+            get(list_engines).post(create_engine),
+        )
+        .route("/v1/organizations/{org}/engine-roles", get(list_roles))
         .route(
             "/v1/organizations/{org}/engines/{engine}/roles",
             post(create_role),
         )
         .route("/v1/organizations/{org}/leases", get(list_leases))
+        .route(
+            "/v1/organizations/{org}/leases/reconcile",
+            post(reconcile_expired_leases),
+        )
         .route(
             "/v1/organizations/{org}/engine-roles/{role}/leases",
             post(issue_lease),
@@ -83,6 +91,140 @@ struct IssueLeaseRequest {
 #[derive(Deserialize)]
 struct RenewLeaseRequest {
     increment_seconds: Option<i32>,
+}
+
+async fn list_engines(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+    let items = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::SecretList,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        LeaseRepo.list_engines(&mut conn, org_id).await
+    })?;
+    Ok(Json(json!({ "items": items, "total": items.len() })))
+}
+
+async fn list_roles(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+    let items = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::SecretList,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        LeaseRepo.list_roles(&mut conn, org_id).await
+    })?;
+    Ok(Json(json!({ "items": items, "total": items.len() })))
+}
+
+/// Reconcile and clean up expired active leases (e.g. drop orphaned PostgreSQL roles).
+async fn reconcile_expired_leases(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+
+    let expired: Vec<(Lease, Option<EngineConfig>)> = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::LeaseRevoke,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let leases = LeaseRepo
+            .list_expired_active_leases(&mut conn, org_id)
+            .await?;
+        let mut out = Vec::with_capacity(leases.len());
+        for lease in leases {
+            let eng = if let Some(role) = LeaseRepo
+                .find_role(&mut conn, org_id, lease.role_id)
+                .await?
+            {
+                LeaseRepo
+                    .find_engine(&mut conn, org_id, role.engine_id)
+                    .await?
+            } else {
+                None
+            };
+            out.push((lease, eng));
+        }
+        Ok(out)
+    })?;
+
+    let mut reconciled = 0u64;
+    let mut failed = 0u64;
+    for (lease, eng_opt) in expired {
+        let mut external_ok = true;
+        if let Some(eng) = eng_opt
+            && eng.engine_type == EngineType::PostgresReadonly
+            && let Some(db_url) = eng
+                .config_metadata
+                .get("database_url")
+                .and_then(|v| v.as_str())
+            && revoke_pg_readonly_role(db_url, &lease.provider_resource_ref)
+                .await
+                .is_err()
+        {
+            external_ok = false;
+        }
+        if external_ok {
+            if with_tenant_tx!(conn, org_id, {
+                LeaseRepo
+                    .revoke_lease(&mut conn, org_id, lease.lease_id)
+                    .await
+            })
+            .is_ok()
+            {
+                reconciled += 1;
+            } else {
+                failed += 1;
+            }
+        } else {
+            failed += 1;
+        }
+    }
+
+    Ok(Json(json!({
+        "reconciled": reconciled,
+        "failed": failed,
+    })))
 }
 
 async fn create_engine(
@@ -292,6 +434,14 @@ async fn issue_lease(
                 None,
             )
             .await?;
+
+            // Enforce organization max_active_leases quota (`429 QuotaExceeded`)
+            let active_leases = OrgRepo.count_active_leases(&mut conn, org_id).await?;
+            if active_leases >= i64::from(ctx.organization.max_active_leases) {
+                return Err(SmError::QuotaExceeded(
+                    "organization max_active_leases quota exceeded".into(),
+                ));
+            }
             let engine_role = LeaseRepo
                 .find_role(&mut conn, org_id, role_id)
                 .await?
