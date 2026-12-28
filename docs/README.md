@@ -18,5 +18,6 @@ Use this index to choose a task. Every guide reflects verified behavior tested o
 
 ## Operations & Reference
 
-6. [Operations and Wasm-Cloud-Platform deployment](operations.md) — configure `HttpKmsProvider` (OpenBao/Vault Transit), run live `OpenID-Connect-WASI-Hub` integration tests, deploy `deploy/wcp/*.toml` manifests, and package checksummed releases.
-7. [REST API Reference](api-reference.md) — complete table of all 33 `/v1/` and `/health` endpoints, required permissions, and security guarantees.
+6. [Operations and Wasm-Cloud-Platform deployment](operations.md) — configure KMS providers (`quorum-unseal`, `platform-kek`, `http`, `aws-kms`, `gcp-kms`), RFC 8705 mTLS, `sm-cli`, live `OpenID-Connect-WASI-Hub` tests, `deploy/wcp/*.toml` manifests, and checksummed releases.
+7. [REST API Reference](api-reference.md) — complete table of all `/v1/` and `/health` endpoints, required permissions, and security guarantees.
+8. [Security & Compliance Verification Matrix](compliance-matrix.md) — audit-ready mapping from OWASP Secrets Management / ASVS, NIST SP 800-57, RFC 8705, CNSA 2.0 / FIPS 204, and SOC 2 / ISO 27001 controls to exact code and automated tests.
