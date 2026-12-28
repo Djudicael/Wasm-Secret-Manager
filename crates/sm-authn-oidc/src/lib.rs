@@ -7,6 +7,12 @@
 //! - Fetches JWKS over `sm-wasi-http` on `wasm32-wasip3` and `reqwest` on native, with strict
 //!   URL validation (HTTPS, loopback, or node-local `.internal:9080` mesh) to prevent SSRF.
 
+pub mod mtls;
+
+pub use mtls::{
+    MtlsConfig, compute_x5t_s256, decode_certificate_header, verify_certificate_binding,
+};
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use jiff::Timestamp;
@@ -43,6 +49,8 @@ pub struct VerifiedIdentity {
     pub org_id: Option<OrganizationId>,
     pub scopes: Vec<String>,
     pub display_name: Option<String>,
+    /// RFC 8705 §3.1 confirmation thumbprint (`cnf["x5t#S256"]`), if present on the JWT.
+    pub cnf_x5t_s256: Option<String>,
 }
 
 #[derive(Clone)]
@@ -77,6 +85,12 @@ struct ActorClaim {
 }
 
 #[derive(Debug, Deserialize)]
+struct ConfirmationClaim {
+    #[serde(rename = "x5t#S256", default)]
+    x5t_s256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AccessTokenClaims {
     iss: String,
     sub: String,
@@ -93,6 +107,8 @@ struct AccessTokenClaims {
     scp: Option<Vec<String>>,
     #[serde(default)]
     act: Option<ActorClaim>,
+    #[serde(default)]
+    cnf: Option<ConfirmationClaim>,
     #[serde(default)]
     run_id: Option<String>,
     #[serde(default)]
@@ -426,6 +442,10 @@ impl OidcVerifier {
             org_id,
             scopes,
             display_name: claims.preferred_username.or(claims.email),
+            cnf_x5t_s256: claims
+                .cnf
+                .and_then(|c| c.x5t_s256)
+                .filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -546,6 +566,7 @@ mod tests {
                 "exp": now + 300,
                 "scope": "credential.use",
                 "act": {"sub": "harness-run-worker"},
+                "cnf": {"x5t#S256": "abc123thumbprint"},
                 "run_id": run_id.to_string()
             }),
         );
@@ -553,6 +574,7 @@ mod tests {
         let id = verifier.verify_access_token(&token).await.unwrap();
         assert_eq!(id.subject, "user-123");
         assert_eq!(id.actor_subject.as_deref(), Some("harness-run-worker"));
+        assert_eq!(id.cnf_x5t_s256.as_deref(), Some("abc123thumbprint"));
         assert_eq!(id.run_id.map(|r| r.as_uuid()), Some(run_id));
         assert_eq!(id.scopes, vec!["credential.use"]);
     }

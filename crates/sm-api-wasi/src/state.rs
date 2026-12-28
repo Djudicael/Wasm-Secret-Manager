@@ -1,6 +1,6 @@
 //! Runtime configuration and shared Axum `AppState`.
 
-use sm_authn_oidc::{OidcConfig, OidcVerifier};
+use sm_authn_oidc::{MtlsConfig, OidcConfig, OidcVerifier};
 use sm_core::SmError;
 use sm_crypto::{DevLocalKms, HttpKmsProvider, KmsProvider};
 use sm_repository::Connection;
@@ -13,6 +13,7 @@ pub struct AppConfig {
     pub oidc_jwks_uri: String,
     pub oidc_audience: String,
     pub oidc_allowed_issuers: Vec<String>,
+    pub mtls: MtlsConfig,
     pub kms_provider: String,
     pub kms_endpoint: Option<String>,
     pub kms_auth_token: Option<String>,
@@ -39,6 +40,23 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .collect();
+        let mtls = MtlsConfig {
+            trust_proxy_cert_header: std::env::var("SM_MTLS_TRUST_PROXY_CERT_HEADER")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
+            cert_header_name: std::env::var("SM_MTLS_CERT_HEADER")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "client-cert".into()),
+            verify_header_name: std::env::var("SM_MTLS_VERIFY_HEADER")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty()),
+            require_bound_tokens: std::env::var("SM_MTLS_REQUIRE_BOUND_TOKENS")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
+        };
         let kms_provider = std::env::var("SM_KMS_PROVIDER").unwrap_or_else(|_| "dev-local".into());
         let kms_endpoint = std::env::var("SM_KMS_ENDPOINT")
             .ok()
@@ -68,6 +86,7 @@ impl AppConfig {
             oidc_jwks_uri,
             oidc_audience,
             oidc_allowed_issuers,
+            mtls,
             kms_provider,
             kms_endpoint,
             kms_auth_token,

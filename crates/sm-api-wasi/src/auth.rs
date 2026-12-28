@@ -6,7 +6,7 @@ use axum::extract::FromRequestParts;
 use axum::http::header;
 use axum::http::request::Parts;
 use jiff::Timestamp;
-use sm_authn_oidc::VerifiedIdentity;
+use sm_authn_oidc::{VerifiedIdentity, verify_certificate_binding};
 use sm_core::*;
 use sm_crypto::compute_audit_hash;
 use sm_repository::{AuditRepo, Connection, IamRepo, OrgRepo, RunGrantRepo, SystemRepo};
@@ -70,6 +70,25 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             .verify_access_token(token)
             .await
             .map_err(|e| ApiError::new(e, &request_id))?;
+
+        let cert_header = parts
+            .headers
+            .get(state.config.mtls.cert_header_name.as_str())
+            .and_then(|v| v.to_str().ok());
+        let verify_header = state
+            .config
+            .mtls
+            .verify_header_name
+            .as_deref()
+            .and_then(|name| parts.headers.get(name))
+            .and_then(|v| v.to_str().ok());
+        verify_certificate_binding(
+            &state.config.mtls,
+            identity.cnf_x5t_s256.as_deref(),
+            cert_header,
+            verify_header,
+        )
+        .map_err(|e| ApiError::new(e, &request_id))?;
 
         Ok(Self {
             identity,

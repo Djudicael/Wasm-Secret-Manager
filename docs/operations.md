@@ -13,6 +13,25 @@ SM_KMS_AUTH_TOKEN=<short-lived-service-token>
 
 `HttpKmsProvider` binds each DEK wrap/unwrap call with the canonical base64 `context` (tenant + secret + version AAD) and uses `sm-wasi-http` on `wasm32-wasip3` with bounded timeouts and no HTTP redirects.
 
+## Mutual-TLS Certificate-Bound Access Tokens (RFC 8705)
+
+`sm_api_wasi.wasm` supports **RFC 8705 §3** certificate-bound access tokens (`cnf["x5t#S256"]`) issued by **OpenID Connect WASI Hub (`0.4.0+`)** behind a TLS-terminating edge proxy (Wasm-Cloud-Platform gateway, Envoy, Caddy, Traefik, Nginx, HAProxy).
+
+```bash
+# Required opt-in (defaults to false / fail-closed).
+# Enable ONLY when the first-hop proxy strips and overwrites incoming cert headers.
+SM_MTLS_TRUST_PROXY_CERT_HEADER=true
+# Header carrying the client cert: RFC 9440 `:BASE64:`, URL-encoded PEM, raw PEM, or raw Base64 DER
+SM_MTLS_CERT_HEADER=client-cert
+# Optional: require proxy PKI verification header (SUCCESS, VERIFIED, or 0)
+SM_MTLS_VERIFY_HEADER=x-ssl-client-verify
+# Optional: reject any access token that does not carry cnf.x5t#S256
+SM_MTLS_REQUIRE_BOUND_TOKENS=false
+```
+
+- When an access token contains `cnf.x5t#S256`, `sm-api-wasi` computes `base64url_nopad(SHA-256(DER))` of the forwarded client certificate in pure Rust and compares it in constant time.
+- If `SM_MTLS_TRUST_PROXY_CERT_HEADER=false`, any certificate-bound token is **rejected fail-closed (`401`)** so sender-constrained tokens can never silently downgrade.
+
 ## Wasm-Cloud-Platform Manifests (`deploy/wcp/`)
 
 Two WASI 0.3 components are deployed per environment:

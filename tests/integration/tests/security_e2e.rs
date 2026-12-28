@@ -192,6 +192,7 @@ fn build_test_app(runtime_url: &str, sk: &SigningKey) -> axum::Router {
         oidc_jwks_uri: "https://oidc.test.local/jwks".into(),
         oidc_audience: "secret-manager".into(),
         oidc_allowed_issuers: vec![],
+        mtls: sm_authn_oidc::MtlsConfig::default(),
         kms_provider: "dev-local".into(),
         kms_endpoint: None,
         kms_auth_token: None,
@@ -1089,4 +1090,194 @@ async fn http_kms_provider_roundtrip_against_mock_transit() {
     assert_eq!(decrypted.expose(), plaintext.expose());
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn rfc8705_mtls_certificate_bound_access_token_enforcement() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use sm_api_wasi::auth::AuthenticatedCaller;
+    use sm_authn_oidc::{MtlsConfig, compute_x5t_s256};
+
+    let sk = SigningKey::from_bytes(&[77u8; 32]);
+    let mut keys = HashMap::new();
+    keys.insert(
+        "test-k1".to_string(),
+        JwkPublicKey::Ed25519(sk.verifying_key()),
+    );
+    let oidc = OidcVerifier::with_static_keys(
+        OidcConfig {
+            primary_issuer: "https://oidc.mtls.test".into(),
+            allowed_issuers: vec![],
+            jwks_uri: "https://oidc.mtls.test/jwks".into(),
+            expected_audience: "secret-manager".into(),
+        },
+        keys,
+    );
+    let kms = Arc::new(
+        DevLocalKms::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .unwrap(),
+    );
+    let db_config = Arc::new(
+        wasi_pg_client::Config::from_uri("postgresql://sm_runtime:sm_runtime@127.0.0.1:5432/sm")
+            .unwrap(),
+    );
+
+    let cert_der = b"\x30\x82\x01\x0amock-client-cert-der-for-rfc8705";
+    let wrong_der = b"\x30\x82\x01\x0adifferent-client-cert-der";
+    let thumbprint = compute_x5t_s256(cert_der);
+    let cert_header = format!(":{}:", BASE64.encode(cert_der));
+    let wrong_cert_header = format!(":{}:", BASE64.encode(wrong_der));
+
+    let now = Timestamp::now().as_second();
+    let bound_token = sign_jwt(
+        &sk,
+        json!({
+            "iss": "https://oidc.mtls.test",
+            "sub": "svc-mtls-worker",
+            "aud": "secret-manager",
+            "exp": now + 300,
+            "cnf": { "x5t#S256": thumbprint }
+        }),
+    );
+    let unbound_token = sign_jwt(
+        &sk,
+        json!({
+            "iss": "https://oidc.mtls.test",
+            "sub": "svc-plain-worker",
+            "aud": "secret-manager",
+            "exp": now + 300
+        }),
+    );
+
+    let make_probe_router = |mtls: MtlsConfig| {
+        let state = AppState {
+            config: Arc::new(AppConfig {
+                database_url: "postgresql://sm_runtime:sm_runtime@127.0.0.1:5432/sm".into(),
+                oidc_issuer: "https://oidc.mtls.test".into(),
+                oidc_jwks_uri: "https://oidc.mtls.test/jwks".into(),
+                oidc_audience: "secret-manager".into(),
+                oidc_allowed_issuers: vec![],
+                mtls,
+                kms_provider: "dev-local".into(),
+                kms_endpoint: None,
+                kms_auth_token: None,
+                dev_kms_key_hex: None,
+                environment: "test".into(),
+                max_payload_bytes: 65_536,
+                cors_allowed_origins: vec![],
+            }),
+            db_config: db_config.clone(),
+            oidc: oidc.clone(),
+            kms: kms.clone(),
+        };
+        axum::Router::new()
+            .route(
+                "/probe",
+                axum::routing::get(
+                    |caller: AuthenticatedCaller| async move { caller.identity.subject },
+                ),
+            )
+            .with_state(state)
+    };
+
+    // 1. Fail-closed when trust_proxy_cert_header is false
+    let disabled_app = make_probe_router(MtlsConfig::default());
+    let resp = disabled_app
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .header("authorization", format!("Bearer {bound_token}"))
+                .header("client-cert", &cert_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Enabled + strict verify header + require_bound_tokens
+    let strict_app = make_probe_router(MtlsConfig {
+        trust_proxy_cert_header: true,
+        cert_header_name: "client-cert".into(),
+        verify_header_name: Some("x-ssl-client-verify".into()),
+        require_bound_tokens: true,
+    });
+
+    // Matching cert + SUCCESS -> 200 OK
+    let resp = strict_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .header("authorization", format!("Bearer {bound_token}"))
+                .header("client-cert", &cert_header)
+                .header("x-ssl-client-verify", "SUCCESS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Mismatched cert -> 401
+    let resp = strict_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .header("authorization", format!("Bearer {bound_token}"))
+                .header("client-cert", &wrong_cert_header)
+                .header("x-ssl-client-verify", "SUCCESS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Missing cert -> 401
+    let resp = strict_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .header("authorization", format!("Bearer {bound_token}"))
+                .header("x-ssl-client-verify", "SUCCESS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Failed proxy verify header -> 401
+    let resp = strict_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .header("authorization", format!("Bearer {bound_token}"))
+                .header("client-cert", &cert_header)
+                .header("x-ssl-client-verify", "FAILED")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Unbound token rejected when require_bound_tokens = true -> 401
+    let resp = strict_app
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .header("authorization", format!("Bearer {unbound_token}"))
+                .header("client-cert", &cert_header)
+                .header("x-ssl-client-verify", "SUCCESS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

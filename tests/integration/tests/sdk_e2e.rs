@@ -154,6 +154,7 @@ async fn sdk_and_harness_broker_session_end_to_end() {
             oidc_jwks_uri: "https://oidc.sdk.test/jwks".into(),
             oidc_audience: "secret-manager".into(),
             oidc_allowed_issuers: vec![],
+            mtls: sm_authn_oidc::MtlsConfig::default(),
             kms_provider: "dev-local".into(),
             kms_endpoint: None,
             kms_auth_token: None,
