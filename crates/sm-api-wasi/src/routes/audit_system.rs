@@ -23,8 +23,21 @@ pub fn router() -> Router<AppState> {
             get(verify_audit_chain),
         )
         .route("/v1/system/seal", get(get_seal_status))
+        .route("/v1/system/quorum", get(get_quorum_status))
         .route("/v1/organizations/{org}/system/lock", post(lock_system))
         .route("/v1/organizations/{org}/system/unseal", post(unseal_system))
+        .route(
+            "/v1/organizations/{org}/system/quorum/init",
+            post(init_quorum_kms),
+        )
+        .route(
+            "/v1/organizations/{org}/system/quorum/unseal",
+            post(submit_quorum_share),
+        )
+        .route(
+            "/v1/organizations/{org}/system/quorum/seal",
+            post(seal_quorum_kms),
+        )
 }
 
 #[derive(Deserialize)]
@@ -38,6 +51,17 @@ struct AuditQuery {
 struct SealChangeRequest {
     #[serde(default)]
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct QuorumInitRequest {
+    threshold: u8,
+    total_shares: u8,
+}
+
+#[derive(Deserialize)]
+struct QuorumShareRequest {
+    share: String,
 }
 
 async fn list_audit_events(
@@ -248,4 +272,167 @@ async fn unseal_system(
     })?;
 
     Ok(Json(status))
+}
+
+async fn get_quorum_status(
+    State(state): State<AppState>,
+    _caller: AuthenticatedCaller,
+) -> Result<Json<sm_crypto::QuorumUnsealStatus>, ApiError> {
+    let q = state
+        .quorum_kms
+        .as_ref()
+        .ok_or_else(|| SmError::InvalidInput("quorum-unseal KMS provider is not enabled".into()))?;
+    Ok(Json(q.status()))
+}
+
+async fn init_quorum_kms(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+    Json(req): Json<QuorumInitRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let q = state
+        .quorum_kms
+        .as_ref()
+        .ok_or_else(|| SmError::InvalidInput("quorum-unseal KMS provider is not enabled".into()))?;
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+
+    with_tenant_tx!(conn, org_id, {
+        let ctx = authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::KeySeal,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        record_audit(
+            &mut conn,
+            Some(org_id),
+            &ctx.principal.principal_id.to_string(),
+            &caller.identity.subject,
+            None,
+            &caller.request_id,
+            "key.quorum.init",
+            None,
+            None,
+            ctx.capability.policy_revision(),
+            AuditDecision::Allow,
+            AuditPhase::Completed,
+            "initialized",
+            "quorum_init",
+        )
+        .await
+    })?;
+
+    let (shares, key_fingerprint) = q.initialize_quorum(req.threshold, req.total_shares)?;
+    Ok(Json(json!({
+        "shares": shares,
+        "key_fingerprint": key_fingerprint,
+        "status": q.status(),
+    })))
+}
+
+async fn submit_quorum_share(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+    Json(req): Json<QuorumShareRequest>,
+) -> Result<Json<sm_crypto::QuorumUnsealStatus>, ApiError> {
+    let q = state
+        .quorum_kms
+        .as_ref()
+        .ok_or_else(|| SmError::InvalidInput("quorum-unseal KMS provider is not enabled".into()))?;
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+
+    with_tenant_tx!(conn, org_id, {
+        let ctx = authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::KeySeal,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        record_audit(
+            &mut conn,
+            Some(org_id),
+            &ctx.principal.principal_id.to_string(),
+            &caller.identity.subject,
+            None,
+            &caller.request_id,
+            "key.quorum.share",
+            None,
+            None,
+            ctx.capability.policy_revision(),
+            AuditDecision::Allow,
+            AuditPhase::Completed,
+            "submitted",
+            "quorum_share",
+        )
+        .await
+    })?;
+
+    let status = q.submit_share(&req.share)?;
+    Ok(Json(status))
+}
+
+async fn seal_quorum_kms(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<sm_crypto::QuorumUnsealStatus>, ApiError> {
+    let q = state
+        .quorum_kms
+        .as_ref()
+        .ok_or_else(|| SmError::InvalidInput("quorum-unseal KMS provider is not enabled".into()))?;
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+
+    with_tenant_tx!(conn, org_id, {
+        let ctx = authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::KeySeal,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        record_audit(
+            &mut conn,
+            Some(org_id),
+            &ctx.principal.principal_id.to_string(),
+            &caller.identity.subject,
+            None,
+            &caller.request_id,
+            "key.quorum.seal",
+            None,
+            None,
+            ctx.capability.policy_revision(),
+            AuditDecision::Allow,
+            AuditPhase::Completed,
+            "sealed",
+            "quorum_seal",
+        )
+        .await
+    })?;
+
+    Ok(Json(q.seal()))
 }

@@ -16,8 +16,12 @@ use serde::Deserialize;
 use serde_json::json;
 use sm_core::validation::validate_slug;
 use sm_core::*;
-use sm_repository::{Connection, LeaseRepo, OrgRepo, with_tenant_tx};
+use sm_crypto::{EncryptedEnvelope, EnvelopeAad, decrypt_secret};
+use sm_repository::{Connection, LeaseRepo, OrgRepo, SecretRepo, with_tenant_tx};
+use std::time::Duration;
+use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -419,7 +423,7 @@ async fn issue_lease(
     let mut conn = state.connect().await?;
 
     // Step 1: Authorize and resolve role + engine config inside short DB tx
-    let (principal_id, engine, engine_role, expires_at, max_expires_at) =
+    let (principal_id, engine, engine_role, expires_at, max_expires_at, oauth_secret_bundle) =
         with_tenant_tx!(conn, org_id, {
             let ctx = authorize_in_org(
                 &mut conn,
@@ -471,12 +475,50 @@ async fn issue_lease(
             let max_expires_at = Timestamp::from_second(now.as_second() + i64::from(max_ttl))
                 .map_err(|_| SmError::InvalidInput("invalid max expiry".into()))?;
 
+            let oauth_secret_bundle = if engine.engine_type == EngineType::OauthClient
+                && let Some(cred_secret_id) = engine.credential_secret_id
+            {
+                let secret = SecretRepo
+                    .find_secret(&mut conn, org_id, cred_secret_id)
+                    .await?
+                    .ok_or_else(|| {
+                        SmError::NotFound("engine credential secret not found".into())
+                    })?;
+                let active_vid = SecretRepo
+                    .resolve_active_version_id(&mut conn, org_id, cred_secret_id)
+                    .await?
+                    .ok_or_else(|| {
+                        SmError::PreconditionFailed(
+                            "engine credential secret has no enabled version".into(),
+                        )
+                    })?;
+                let (_meta, envelope_opt) = SecretRepo
+                    .load_version_envelope(&mut conn, org_id, cred_secret_id, active_vid)
+                    .await?
+                    .ok_or_else(|| {
+                        SmError::NotFound("engine credential version not found".into())
+                    })?;
+                let envelope_bytes = envelope_opt
+                    .ok_or_else(|| SmError::CryptoIntegrity("missing envelope bytes".into()))?;
+                let envelope = EncryptedEnvelope::from_bytes(&envelope_bytes)?;
+                Some((
+                    format!("tenant-kek-{org_id}"),
+                    cred_secret_id,
+                    active_vid,
+                    secret.payload_type,
+                    envelope,
+                ))
+            } else {
+                None
+            };
+
             Ok((
                 ctx.principal.principal_id,
                 engine,
                 engine_role,
                 expires_at,
                 max_expires_at,
+                oauth_secret_bundle,
             ))
         })?;
 
@@ -494,6 +536,95 @@ async fn issue_lease(
             "expires_at": expires_at,
         });
         (username, Some(creds))
+    } else if engine.engine_type == EngineType::OauthClient {
+        let token_endpoint = engine
+            .config_metadata
+            .get("token_endpoint")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SmError::InvalidInput(
+                    "oauth_client engine requires config_metadata.token_endpoint".into(),
+                )
+            })?;
+        validate_oauth_endpoint(token_endpoint, &engine.allowed_destinations)?;
+
+        let (mut client_id, mut client_secret) = if let Some((
+            kek_ref,
+            cred_secret_id,
+            active_vid,
+            payload_type,
+            env,
+        )) = oauth_secret_bundle
+        {
+            let aad = EnvelopeAad::new(org_id, cred_secret_id, active_vid, &payload_type);
+            let plain = decrypt_secret(state.kms.as_ref(), &kek_ref, &aad, &env).await?;
+            let parsed: serde_json::Value =
+                serde_json::from_slice(plain.expose()).map_err(|_| {
+                    SmError::InvalidInput("oauth_client credential secret must be JSON".into())
+                })?;
+            let cid = parsed
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    SmError::InvalidInput("missing client_id in credential secret".into())
+                })?
+                .to_string();
+            let csec = parsed
+                .get("client_secret")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    SmError::InvalidInput("missing client_secret in credential secret".into())
+                })?
+                .to_string();
+            (cid, csec)
+        } else {
+            let cid = engine
+                .config_metadata
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "oauth_client requires credential_secret_id or config_metadata.client_id"
+                            .into(),
+                    )
+                })?
+                .to_string();
+            let csec = engine
+                .config_metadata
+                .get("client_secret")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    SmError::InvalidInput("oauth_client requires credential_secret_id or config_metadata.client_secret".into())
+                })?
+                .to_string();
+            (cid, csec)
+        };
+
+        let scope = engine
+            .config_metadata
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .or_else(|| engine_role.allowed_operations.first().map(String::as_str));
+        let audience = engine
+            .config_metadata
+            .get("audience")
+            .and_then(|v| v.as_str());
+
+        let token_res = provision_oauth2_client_credentials(
+            token_endpoint,
+            &client_id,
+            &client_secret,
+            scope,
+            audience,
+        )
+        .await;
+        client_id.zeroize();
+        client_secret.zeroize();
+        let creds = token_res?;
+        (
+            format!("oauth2-{}-{}", engine_role.name, Uuid::now_v7()),
+            Some(creds),
+        )
     } else {
         (
             format!("lease-{}-{}", engine_role.name, Uuid::now_v7()),
@@ -622,4 +753,121 @@ async fn revoke_lease(
     })?;
 
     Ok(Json(revoked))
+}
+
+fn validate_oauth_endpoint(raw: &str, allowed_destinations: &[String]) -> Result<(), SmError> {
+    let url = Url::parse(raw)
+        .map_err(|_| SmError::InvalidInput("invalid oauth_client token_endpoint URL".into()))?;
+    let loopback = url.host_str() == Some("localhost")
+        || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+    let mesh = url.host_str().is_some_and(|h| h.ends_with(".internal")) && url.port() == Some(9080);
+    if !(url.scheme() == "https" || (url.scheme() == "http" && (loopback || mesh))) {
+        return Err(SmError::InvalidInput(
+            "oauth_client token_endpoint must use HTTPS (or loopback/mesh in dev)".into(),
+        ));
+    }
+    if !allowed_destinations.is_empty() {
+        let origin = url.origin().ascii_serialization();
+        if !allowed_destinations
+            .iter()
+            .any(|d| d.trim().trim_end_matches('/') == origin)
+        {
+            return Err(SmError::Forbidden(
+                "oauth_client token_endpoint is not in engine allowed_destinations".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn provision_oauth2_client_credentials(
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: &str,
+    scope: Option<&str>,
+    audience: Option<&str>,
+) -> Result<serde_json::Value, SmError> {
+    let mut form_pairs: Vec<(&str, &str)> = vec![
+        ("grant_type", "client_credentials"),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+    ];
+    if let Some(s) = scope.filter(|s| !s.trim().is_empty()) {
+        form_pairs.push(("scope", s));
+    }
+    if let Some(a) = audience.filter(|a| !a.trim().is_empty()) {
+        form_pairs.push(("audience", a));
+    }
+    let body_str = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form_pairs)
+        .finish();
+
+    let raw = oauth_http_post(token_endpoint, body_str.into_bytes()).await?;
+    let parsed: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| SmError::ProviderUncertain("invalid OAuth2 token response JSON".into()))?;
+    let access_token = parsed
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| SmError::ProviderUncertain("OAuth2 response missing access_token".into()))?;
+
+    Ok(json!({
+        "access_token": access_token,
+        "token_type": parsed.get("token_type").and_then(|v| v.as_str()).unwrap_or("Bearer"),
+        "expires_in": parsed.get("expires_in").and_then(|v| v.as_i64()),
+        "scope": parsed.get("scope").and_then(|v| v.as_str()),
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn oauth_http_post(url: &str, body: Vec<u8>) -> Result<Vec<u8>, SmError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SmError::Unavailable(format!("OAuth2 HTTP client error: {e}")))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| SmError::Unavailable("OAuth2 token endpoint unavailable".into()))?;
+    if !resp.status().is_success() {
+        return Err(SmError::ProviderUncertain(format!(
+            "OAuth2 token endpoint returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| SmError::Unavailable("OAuth2 response read failed".into()))?;
+    if bytes.len() > 65_536 {
+        return Err(SmError::Unavailable("OAuth2 response too large".into()));
+    }
+    Ok(bytes.to_vec())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn oauth_http_post(url: &str, body: Vec<u8>) -> Result<Vec<u8>, SmError> {
+    let req = sm_wasi_http::Request::post(url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .body(sm_wasi_http::Body::from(body))
+        .map_err(|e| SmError::Unavailable(format!("invalid OAuth2 request: {e}")))?;
+    let resp = sm_wasi_http::send_with_timeout(req, Duration::from_secs(5))
+        .await
+        .map_err(|_| SmError::Unavailable("OAuth2 token endpoint unavailable".into()))?;
+    if !resp.status().is_success() {
+        return Err(SmError::ProviderUncertain(format!(
+            "OAuth2 token endpoint returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    sm_wasi_http::read_body_limited(resp, 65_536, Duration::from_secs(5))
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|_| SmError::Unavailable("OAuth2 body read failed".into()))
 }

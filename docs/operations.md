@@ -1,17 +1,39 @@
 # Operations and Wasm-Cloud-Platform Deployment
 
-## External KMS (`HttpKmsProvider`)
+## KMS Providers (Autonomous WASI Production & Optional Cloud Adapters)
 
-`SM_KMS_PROVIDER=dev-local` is **rejected at startup** when `SM_ENVIRONMENT=production`. In production, configure an external OpenBao / Vault Transit-compatible KMS:
+`SM_KMS_PROVIDER=dev-local` is **rejected at startup** when `SM_ENVIRONMENT=production`. Choose the mode that fits your deployment:
+
+1. **Autonomous Shamir Quorum Unseal (`SM_KMS_PROVIDER=quorum-unseal`)** — zero external KMS dependency:
+   - Starts sealed in memory (`SM_QUORUM_THRESHOLD=3`, optional `SM_QUORUM_KEY_FINGERPRINT`).
+   - Initialize `t-of-n` shares via `POST /v1/organizations/{org}/system/quorum/init`, unseal via `POST /v1/organizations/{org}/system/quorum/unseal`, and immediately zeroize the root KEK via `POST /v1/organizations/{org}/system/quorum/seal` (or via `sm-cli quorum init|unseal|seal`).
+2. **Autonomous Platform-Injected KEK (`SM_KMS_PROVIDER=platform-kek`)** — zero external KMS dependency:
+   - Uses a high-entropy 32-byte hex root KEK (`SM_PLATFORM_KEK_HEX`) injected by `Wasm-Cloud-Platform`'s sealed runtime secrets.
+3. **OpenBao / Vault Transit HTTP KMS (`SM_KMS_PROVIDER=http`)**:
+   ```bash
+   SM_ENVIRONMENT=production
+   SM_KMS_PROVIDER=http
+   SM_KMS_ENDPOINT=https://kms.security.internal:8200
+   SM_KMS_AUTH_TOKEN=<short-lived-service-token>
+   ```
+4. **AWS KMS (`SM_KMS_PROVIDER=aws-kms`)** — pure-Rust AWS SigV4 (`SM_AWS_KMS_REGION`, `SM_AWS_KMS_ACCESS_KEY_ID`, `SM_AWS_KMS_SECRET_ACCESS_KEY`, optional `SM_AWS_KMS_SESSION_TOKEN` / `SM_AWS_KMS_ENDPOINT` / `SM_AWS_KMS_DEFAULT_KEY_ID`).
+5. **Google Cloud KMS (`SM_KMS_PROVIDER=gcp-kms`)** — Cloud KMS v1 REST (`SM_GCP_KMS_KEY_RESOURCE`, `SM_GCP_KMS_ACCESS_TOKEN`, optional `SM_GCP_KMS_ENDPOINT`).
+
+All 5 production providers bind each DEK wrap/unwrap call with canonical AAD context and compile natively to **`wasm32-wasip3`**.
+
+## Developer & CI/CD Runner (`sm-cli`)
+
+`crates/sm-cli` fetches secrets over HTTPS/OIDC and injects them directly into child process environments without ever writing plaintext secrets to disk:
 
 ```bash
-SM_ENVIRONMENT=production
-SM_KMS_PROVIDER=http
-SM_KMS_ENDPOINT=https://kms.security.internal:8200
-SM_KMS_AUTH_TOKEN=<short-lived-service-token>
-```
+export SM_API_URL=https://sm.example.internal
+export SM_ACCESS_TOKEN=<oidc-bearer-token>
+export SM_ORG_ID=<org-uuid>
 
-`HttpKmsProvider` binds each DEK wrap/unwrap call with the canonical base64 `context` (tenant + secret + version AAD) and uses `sm-wasi-http` on `wasm32-wasip3` with bounded timeouts and no HTTP redirects.
+sm-cli run --map DATABASE_URL=<secret-uuid> --map API_KEY=<secret-uuid> -- ./my-service
+sm-cli export-env --map API_KEY=<secret-uuid>
+sm-cli quorum status
+```
 
 ## Mutual-TLS Certificate-Bound Access Tokens (RFC 8705)
 

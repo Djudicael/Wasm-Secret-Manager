@@ -2,7 +2,10 @@
 
 use sm_authn_oidc::{MtlsConfig, OidcConfig, OidcVerifier};
 use sm_core::SmError;
-use sm_crypto::{DevLocalKms, HttpKmsProvider, KmsProvider};
+use sm_crypto::{
+    AwsKmsProvider, DevLocalKms, GcpKmsProvider, HttpKmsProvider, KmsProvider, PlatformKekKms,
+    QuorumSealedKms,
+};
 use sm_repository::Connection;
 use std::sync::Arc;
 
@@ -18,9 +21,53 @@ pub struct AppConfig {
     pub kms_endpoint: Option<String>,
     pub kms_auth_token: Option<String>,
     pub dev_kms_key_hex: Option<String>,
+    pub platform_kek_hex: Option<String>,
+    pub quorum_threshold: u8,
+    pub quorum_key_fingerprint: Option<String>,
+    pub aws_kms_region: Option<String>,
+    pub aws_kms_access_key_id: Option<String>,
+    pub aws_kms_secret_access_key: Option<String>,
+    pub aws_kms_session_token: Option<String>,
+    pub aws_kms_endpoint: Option<String>,
+    pub aws_kms_default_key_id: Option<String>,
+    pub gcp_kms_endpoint: Option<String>,
+    pub gcp_kms_key_resource: Option<String>,
+    pub gcp_kms_access_token: Option<String>,
     pub environment: String,
     pub max_payload_bytes: usize,
     pub cors_allowed_origins: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            database_url: "postgresql://localhost:5432/secret_manager?sslmode=prefer".into(),
+            oidc_issuer: "http://localhost:8080/oidc".into(),
+            oidc_jwks_uri: "http://localhost:8080/oidc/jwks".into(),
+            oidc_audience: "secret-manager".into(),
+            oidc_allowed_issuers: vec![],
+            mtls: MtlsConfig::default(),
+            kms_provider: "dev-local".into(),
+            kms_endpoint: None,
+            kms_auth_token: None,
+            dev_kms_key_hex: None,
+            platform_kek_hex: None,
+            quorum_threshold: 2,
+            quorum_key_fingerprint: None,
+            aws_kms_region: None,
+            aws_kms_access_key_id: None,
+            aws_kms_secret_access_key: None,
+            aws_kms_session_token: None,
+            aws_kms_endpoint: None,
+            aws_kms_default_key_id: None,
+            gcp_kms_endpoint: None,
+            gcp_kms_key_resource: None,
+            gcp_kms_access_token: None,
+            environment: "development".into(),
+            max_payload_bytes: 65_536,
+            cors_allowed_origins: vec![],
+        }
+    }
 }
 
 impl AppConfig {
@@ -67,6 +114,43 @@ impl AppConfig {
         let dev_kms_key_hex = std::env::var("SM_DEV_KMS_KEY_HEX")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let platform_kek_hex = std::env::var("SM_PLATFORM_KEK_HEX")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let quorum_threshold = std::env::var("SM_QUORUM_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let quorum_key_fingerprint = std::env::var("SM_QUORUM_KEY_FINGERPRINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let aws_kms_region = std::env::var("SM_AWS_KMS_REGION")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let aws_kms_access_key_id = std::env::var("SM_AWS_KMS_ACCESS_KEY_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let aws_kms_secret_access_key = std::env::var("SM_AWS_KMS_SECRET_ACCESS_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let aws_kms_session_token = std::env::var("SM_AWS_KMS_SESSION_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let aws_kms_endpoint = std::env::var("SM_AWS_KMS_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let aws_kms_default_key_id = std::env::var("SM_AWS_KMS_DEFAULT_KEY_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let gcp_kms_endpoint = std::env::var("SM_GCP_KMS_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let gcp_kms_key_resource = std::env::var("SM_GCP_KMS_KEY_RESOURCE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let gcp_kms_access_token = std::env::var("SM_GCP_KMS_ACCESS_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let environment = std::env::var("SM_ENVIRONMENT").unwrap_or_else(|_| "development".into());
         let max_payload_bytes = std::env::var("SM_MAX_PAYLOAD_BYTES")
             .ok()
@@ -91,6 +175,18 @@ impl AppConfig {
             kms_endpoint,
             kms_auth_token,
             dev_kms_key_hex,
+            platform_kek_hex,
+            quorum_threshold,
+            quorum_key_fingerprint,
+            aws_kms_region,
+            aws_kms_access_key_id,
+            aws_kms_secret_access_key,
+            aws_kms_session_token,
+            aws_kms_endpoint,
+            aws_kms_default_key_id,
+            gcp_kms_endpoint,
+            gcp_kms_key_resource,
+            gcp_kms_access_token,
             environment,
             max_payload_bytes,
             cors_allowed_origins,
@@ -104,6 +200,7 @@ pub struct AppState {
     pub db_config: Arc<wasi_pg_client::Config>,
     pub oidc: OidcVerifier,
     pub kms: Arc<dyn KmsProvider>,
+    pub quorum_kms: Option<Arc<QuorumSealedKms>>,
 }
 
 impl AppState {
@@ -118,6 +215,7 @@ impl AppState {
             expected_audience: config.oidc_audience.clone(),
         })?;
 
+        let mut quorum_kms: Option<Arc<QuorumSealedKms>> = None;
         let kms: Arc<dyn KmsProvider> = match config.kms_provider.as_str() {
             "dev-local" => {
                 if config.environment.eq_ignore_ascii_case("production") {
@@ -130,6 +228,22 @@ impl AppState {
                     .as_deref()
                     .unwrap_or("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
                 Arc::new(DevLocalKms::from_hex(hex)?)
+            }
+            "platform-kek" => {
+                let hex = config.platform_kek_hex.as_deref().ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "SM_PLATFORM_KEK_HEX is required for SM_KMS_PROVIDER=platform-kek".into(),
+                    )
+                })?;
+                Arc::new(PlatformKekKms::from_hex(hex)?)
+            }
+            "quorum-unseal" => {
+                let q = Arc::new(QuorumSealedKms::new(
+                    config.quorum_threshold,
+                    config.quorum_key_fingerprint.clone(),
+                )?);
+                quorum_kms = Some(q.clone());
+                q
             }
             "http" => {
                 let endpoint = config.kms_endpoint.clone().ok_or_else(|| {
@@ -144,6 +258,49 @@ impl AppState {
                 })?;
                 Arc::new(HttpKmsProvider::new(endpoint, token)?)
             }
+            "aws-kms" => {
+                let region = config.aws_kms_region.clone().ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "SM_AWS_KMS_REGION is required for SM_KMS_PROVIDER=aws-kms".into(),
+                    )
+                })?;
+                let ak = config.aws_kms_access_key_id.clone().ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "SM_AWS_KMS_ACCESS_KEY_ID is required for SM_KMS_PROVIDER=aws-kms".into(),
+                    )
+                })?;
+                let sk = config.aws_kms_secret_access_key.clone().ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "SM_AWS_KMS_SECRET_ACCESS_KEY is required for SM_KMS_PROVIDER=aws-kms"
+                            .into(),
+                    )
+                })?;
+                Arc::new(AwsKmsProvider::new(
+                    region,
+                    ak,
+                    sk,
+                    config.aws_kms_session_token.clone(),
+                    config.aws_kms_endpoint.clone(),
+                    config.aws_kms_default_key_id.clone(),
+                )?)
+            }
+            "gcp-kms" => {
+                let key_res = config.gcp_kms_key_resource.clone().ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "SM_GCP_KMS_KEY_RESOURCE is required for SM_KMS_PROVIDER=gcp-kms".into(),
+                    )
+                })?;
+                let tok = config.gcp_kms_access_token.clone().ok_or_else(|| {
+                    SmError::InvalidInput(
+                        "SM_GCP_KMS_ACCESS_TOKEN is required for SM_KMS_PROVIDER=gcp-kms".into(),
+                    )
+                })?;
+                Arc::new(GcpKmsProvider::new(
+                    config.gcp_kms_endpoint.clone(),
+                    key_res,
+                    tok,
+                )?)
+            }
             other => {
                 return Err(SmError::InvalidInput(format!(
                     "unsupported SM_KMS_PROVIDER: {other}"
@@ -156,6 +313,7 @@ impl AppState {
             db_config: Arc::new(db_config),
             oidc,
             kms,
+            quorum_kms,
         })
     }
 

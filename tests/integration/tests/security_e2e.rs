@@ -200,6 +200,7 @@ fn build_test_app(runtime_url: &str, sk: &SigningKey) -> axum::Router {
         environment: "test".into(),
         max_payload_bytes: 65_536,
         cors_allowed_origins: vec![],
+        ..AppConfig::default()
     };
     let db_config = wasi_pg_client::Config::from_uri(runtime_url).unwrap();
     let state = AppState {
@@ -207,6 +208,7 @@ fn build_test_app(runtime_url: &str, sk: &SigningKey) -> axum::Router {
         db_config: Arc::new(db_config),
         oidc,
         kms,
+        quorum_kms: None,
     };
     build_router(state)
 }
@@ -1165,10 +1167,12 @@ async fn rfc8705_mtls_certificate_bound_access_token_enforcement() {
                 environment: "test".into(),
                 max_payload_bytes: 65_536,
                 cors_allowed_origins: vec![],
+                ..AppConfig::default()
             }),
             db_config: db_config.clone(),
             oidc: oidc.clone(),
             kms: kms.clone(),
+            quorum_kms: None,
         };
         axum::Router::new()
             .route(

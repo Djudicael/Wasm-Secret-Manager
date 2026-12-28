@@ -14,7 +14,9 @@ Enterprise WASM Secret Manager supports both **typed HTTP connectors** (`http_ty
 
 ## Issuing, Renewing, Revoking, and Reconciling Leases
 
-- **Issue (`POST /v1/organizations/{org}/engine-roles/{role}/leases`)**: bounds TTL to `min(requested, role.max, org.max, run_grant.remaining)`. For `postgres_readonly`, connects via `wasi-pg-client` (both on `wasm32-wasip3` and native), creates a temporary `sm_ro_<hex>` role with a CSPRNG password, `VALID UNTIL`, and `GRANT pg_read_all_data`.
+- **Issue (`POST /v1/organizations/{org}/engine-roles/{role}/leases`)**: bounds TTL to `min(requested, role.max, org.max, run_grant.remaining)`.
+  - For **`postgres_readonly`**: connects via `wasi-pg-client` (both on `wasm32-wasip3` and native), creates a temporary `sm_ro_<hex>` role with a CSPRNG password, `VALID UNTIL`, and `GRANT pg_read_all_data`.
+  - For **`oauth_client`**: decrypts the engine's vaulted OAuth2 client secret (`{"client_id", "client_secret"}`), validates `config_metadata.token_endpoint` against `allowed_destinations` (HTTPS/loopback/mesh, no redirects), exchanges `grant_type=client_credentials` directly from `sm_api_wasi.wasm`, and returns a short-lived leased access token while immediately zeroizing the client secret.
 - **Renew (`POST /v1/organizations/{org}/leases/{lease}/renew`)**: extends an active renewable lease without exceeding `max_expires_at` using optimistic generation checks.
 - **Revoke (`POST /v1/organizations/{org}/leases/{lease}/revoke`)**: terminates active sessions (`pg_terminate_backend`), revokes grants, and executes `DROP ROLE IF EXISTS`.
 - **Reconcile Expired (`POST /v1/organizations/{org}/leases/reconcile` or the Reconcile Expired button)**: cleans up any expired active leases whose clients crashed before revoking.

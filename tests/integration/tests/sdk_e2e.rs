@@ -162,10 +162,12 @@ async fn sdk_and_harness_broker_session_end_to_end() {
             environment: "test".into(),
             max_payload_bytes: 65_536,
             cors_allowed_origins: vec![],
+            ..AppConfig::default()
         }),
         db_config: Arc::new(wasi_pg_client::Config::from_uri(&pg.runtime_url).unwrap()),
         oidc,
         kms,
+        quorum_kms: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

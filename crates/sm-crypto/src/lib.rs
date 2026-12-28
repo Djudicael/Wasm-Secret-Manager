@@ -2,16 +2,23 @@
 //! canonical length-framed AAD, audit hash chaining, and KMS abstraction (`[REQ CR-01..03]`).
 
 pub mod aad;
+pub mod cloud_kms;
 pub mod envelope;
 pub mod http_kms;
 pub mod kms;
 pub mod secret_bytes;
+pub mod shamir;
 
 pub use aad::EnvelopeAad;
+pub use cloud_kms::{AwsKmsProvider, GcpKmsProvider, sign_aws_sigv4};
 pub use envelope::{EncryptedEnvelope, decrypt_secret, encrypt_secret, rewrap_envelope};
 pub use http_kms::HttpKmsProvider;
 pub use kms::{DevLocalKms, KmsProvider, WrappedKey};
 pub use secret_bytes::SecretBytes;
+pub use shamir::{
+    PlatformKekKms, QuorumSealedKms, QuorumUnsealStatus, ShamirShare, combine_shares,
+    root_key_fingerprint, split_secret,
+};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
