@@ -1,0 +1,106 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sm-core",
+    "crates/sm-crypto",
+    "crates/sm-wasi-http",
+    "crates/sm-authn-oidc",
+    "crates/sm-repository",
+    "crates/sm-sdk",
+    "crates/sm-api-wasi",
+    "crates/sm-admin-wasi",
+    "crates/sm-migrate",
+    "crates/sm-dev",
+    "tests/integration",
+]
+default-members = [
+    "crates/sm-core",
+    "crates/sm-crypto",
+    "crates/sm-wasi-http",
+    "crates/sm-authn-oidc",
+    "crates/sm-repository",
+    "crates/sm-sdk",
+    "crates/sm-api-wasi",
+    "crates/sm-admin-wasi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Workspace crates
+sm-core = { version = "0.1.0", path = "crates/sm-core" }
+sm-crypto = { version = "0.1.0", path = "crates/sm-crypto" }
+sm-wasi-http = { version = "0.1.0", path = "crates/sm-wasi-http" }
+sm-authn-oidc = { version = "0.1.0", path = "crates/sm-authn-oidc" }
+sm-repository = { version = "0.1.0", path = "crates/sm-repository" }
+sm-sdk = { version = "0.1.0", path = "crates/sm-sdk" }
+sm-api-wasi = { version = "0.1.0", path = "crates/sm-api-wasi" }
+sm-admin-wasi = { version = "0.1.0", path = "crates/sm-admin-wasi" }
+
+# Async / WASI 0.3 (P3)
+wasip3 = { version = "0.11", features = ["http-compat"] }
+futures-concurrency = "7"
+
+# Web
+axum = { version = "0.8", default-features = false, features = [
+    "json",
+    "matched-path",
+    "original-uri",
+    "query",
+    "tower-log",
+    "tracing",
+] }
+tower = { version = "0.5", default-features = false }
+tower-http = { version = "0.7", features = ["cors"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "json",
+    "form",
+] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Database (wasi-pg-client)
+wasi-pg-client = { version = "0.4.0", default-features = false, features = [
+    "scram",
+    "tracing",
+    "uuid",
+    "serde-json",
+    "jiff",
+] }
+jiff = { version = "1", features = ["serde"] }
+
+# Crypto & Auth
+aes-gcm = "0.11"
+base64 = "0.23"
+ed25519-dalek = { version = "3", features = ["pem", "pkcs8"] }
+getrandom = "0.4"
+hex = "0.4"
+hmac = "0.13"
+ml-dsa = { version = "0.1.3", features = ["pkcs8"] }
+sha2 = "0.11"
+signature = "3.0.0-rc.10"
+zeroize = { version = "1", features = ["derive"] }
+
+# Utils
+anyhow = "1"
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+# Native runtime & tooling
+dotenvy = "0.15"
+tokio = { version = "1.55.0", features = ["rt", "rt-multi-thread", "macros", "net", "signal", "time"] }
+
+[profile.wasi-release]
+inherits = "release"
+opt-level = 2

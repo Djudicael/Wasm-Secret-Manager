@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="sm-api-base-url" content="">
+    <meta name="sm-oidc-authority" content="/oidc">
+    <meta name="sm-oidc-client-id" content="secret-manager-ui">
+    <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';">
+    <link rel="stylesheet" href="/style/main.css">
+    <title>WASM Secret Manager — Enterprise Console</title>
+</head>
+
+<body>
+    <a href="#main-content" class="skip-link">Skip to content</a>
+    <c-header></c-header>
+    <main class="main">
+        <c-sidebar></c-sidebar>
+        <div class="content-area">
+            <router-outlet id="main-content"></router-outlet>
+        </div>
+    </main>
+    <c-toast></c-toast>
+    <script src="/js/index.js" type="module"></script>
+</body>
+
+</html>

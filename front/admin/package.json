@@ -1,0 +1,16 @@
+{
+  "name": "sm-admin-ui",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Enterprise WASM Secret Manager Admin UI - Native Web Components + lit-html",
+  "scripts": {
+    "dev": "node dev.js",
+    "build": "node buildJs.js --prod",
+    "build:dev": "node buildJs.js",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "lit-html": "^3.3.3"
+  }
+}

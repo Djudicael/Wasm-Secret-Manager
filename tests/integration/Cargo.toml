@@ -1,0 +1,27 @@
+[package]
+name = "sm-integration-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+axum = { workspace = true, features = ["tokio", "http1"] }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+jiff = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sm-admin-wasi = { workspace = true }
+sm-api-wasi = { workspace = true }
+sm-authn-oidc = { workspace = true }
+sm-core = { workspace = true }
+sm-crypto = { workspace = true }
+sm-repository = { workspace = true }
+sm-sdk = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+wasi-pg-client = { workspace = true, features = ["tokio-transport"] }

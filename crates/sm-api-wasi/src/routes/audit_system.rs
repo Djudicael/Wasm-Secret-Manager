@@ -1,0 +1,200 @@
+//! Tenant-scoped audit query and system lock/seal control endpoints.
+
+use crate::auth::{AuthenticatedCaller, authorize_in_org, record_audit};
+use crate::error::ApiError;
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use sm_core::*;
+use sm_repository::{AuditRepo, SystemRepo, with_tenant_tx};
+use uuid::Uuid;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/organizations/{org}/audit-events",
+            get(list_audit_events),
+        )
+        .route("/v1/system/seal", get(get_seal_status))
+        .route("/v1/organizations/{org}/system/lock", post(lock_system))
+        .route("/v1/organizations/{org}/system/unseal", post(unseal_system))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    action: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SealChangeRequest {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn list_audit_events(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    Query(q): Query<AuditQuery>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let mut conn = state.connect().await?;
+
+    let (items, total) = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::AuditRead,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo
+            .list_events(&mut conn, org_id, q.action.as_deref(), limit, offset)
+            .await
+    })?;
+
+    Ok(Json(json!({ "items": items, "total": total })))
+}
+
+async fn get_seal_status(
+    State(state): State<AppState>,
+    _caller: AuthenticatedCaller,
+) -> Result<Json<SystemSealStatus>, ApiError> {
+    let mut conn = state.connect().await?;
+    let status = SystemRepo.get_seal_status(&mut conn).await?;
+    Ok(Json(status))
+}
+
+async fn lock_system(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+    Json(req): Json<SealChangeRequest>,
+) -> Result<Json<SystemSealStatus>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+    let reason = if req.reason.trim().is_empty() {
+        "operator emergency lock"
+    } else {
+        req.reason.trim()
+    };
+
+    let status = with_tenant_tx!(conn, org_id, {
+        let ctx = authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::KeySeal,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let status = SystemRepo
+            .set_seal_state(
+                &mut conn,
+                SealState::Locked,
+                reason,
+                &ctx.principal.principal_id.to_string(),
+            )
+            .await?;
+        record_audit(
+            &mut conn,
+            Some(org_id),
+            &ctx.principal.principal_id.to_string(),
+            &caller.identity.subject,
+            None,
+            &caller.request_id,
+            "key.seal.lock",
+            None,
+            None,
+            ctx.capability.policy_revision(),
+            AuditDecision::Allow,
+            AuditPhase::Completed,
+            "locked",
+            "operator_lock",
+        )
+        .await?;
+        Ok(status)
+    })?;
+
+    Ok(Json(status))
+}
+
+async fn unseal_system(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+    Json(req): Json<SealChangeRequest>,
+) -> Result<Json<SystemSealStatus>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+    let reason = if req.reason.trim().is_empty() {
+        "operator unseal"
+    } else {
+        req.reason.trim()
+    };
+
+    // Verify KMS health before unsealing
+    state.kms.health_check().await?;
+
+    let status = with_tenant_tx!(conn, org_id, {
+        let ctx = authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::KeySeal,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let status = SystemRepo
+            .set_seal_state(
+                &mut conn,
+                SealState::Ready,
+                reason,
+                &ctx.principal.principal_id.to_string(),
+            )
+            .await?;
+        record_audit(
+            &mut conn,
+            Some(org_id),
+            &ctx.principal.principal_id.to_string(),
+            &caller.identity.subject,
+            None,
+            &caller.request_id,
+            "key.seal.unseal",
+            None,
+            None,
+            ctx.capability.policy_revision(),
+            AuditDecision::Allow,
+            AuditPhase::Completed,
+            "ready",
+            "operator_unseal",
+        )
+        .await?;
+        Ok(status)
+    })?;
+
+    Ok(Json(status))
+}

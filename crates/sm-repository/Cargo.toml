@@ -1,0 +1,17 @@
+[package]
+name = "sm-repository"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jiff = { workspace = true }
+serde_json = { workspace = true }
+sm-core = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+wasi-pg-client = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wasi-pg-client = { workspace = true, features = ["tokio-transport"] }

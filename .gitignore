@@ -1,0 +1,8 @@
+/target/
+/dist/
+/front/admin/node_modules/
+/front/admin/dist/
+.env
+*.log
+.DS_Store
+Thumbs.db
