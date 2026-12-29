@@ -1075,6 +1075,33 @@ async fn end_to_end_rls_crypto_broker_seal_and_audit() {
         assert_eq!(st, StatusCode::NO_CONTENT);
         hook_task.abort();
 
+        // 11i. Forensic SQL filtering (decision=deny) + full SHA-256 hash recomputation verification
+        let (st, _, denied_list) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/organizations/{org_a_id}/audit-events?decision=deny"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let denied_items = denied_list["items"].as_array().unwrap();
+        assert!(!denied_items.is_empty());
+        assert!(denied_items.iter().all(|e| e["decision"] == "deny"));
+
+        let (st, _, verified) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/organizations/{org_a_id}/audit-events/verify"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(verified["valid"], true);
+        assert_eq!(verified["cryptographic_recomputation"], true);
+        assert!(verified["checked_events"].as_u64().unwrap() > 0);
+
         let (st, _, siem) = send_json(
             &app,
             Method::GET,

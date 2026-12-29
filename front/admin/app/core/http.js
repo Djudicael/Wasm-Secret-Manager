@@ -129,7 +129,19 @@ export const api = {
     http(`/v1/organizations/${orgId}/leases/reconcile`, { method: 'POST' }),
 
   // Audit, Telemetry, Webhooks & System Seal
-  listAudit: (orgId, signal) => http(`/v1/organizations/${orgId}/audit-events`, { signal }),
+  listAudit: (orgId, filtersOrSignal, maybeSignal) => {
+    const isSignal = filtersOrSignal && typeof filtersOrSignal === 'object' && 'aborted' in filtersOrSignal;
+    const signal = isSignal ? filtersOrSignal : maybeSignal;
+    const filters = isSignal ? {} : filtersOrSignal || {};
+    const qs = new URLSearchParams();
+    for (const key of ['action', 'decision', 'actor_id', 'trace_id', 'limit', 'offset']) {
+      if (filters[key] !== undefined && filters[key] !== null && String(filters[key]).trim() !== '') {
+        qs.set(key, String(filters[key]).trim());
+      }
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return http(`/v1/organizations/${orgId}/audit-events${suffix}`, { signal });
+  },
   verifyAuditChain: (orgId, signal) =>
     http(`/v1/organizations/${orgId}/audit-events/verify`, { signal }),
   getOrgMetrics: (orgId, windowHours = 24, signal) =>
@@ -175,4 +187,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
+  getQuorumStatus: (signal) => http('/v1/system/quorum', { signal }),
+  initQuorum: (orgId, threshold, totalShares) =>
+    http(`/v1/organizations/${orgId}/system/quorum/init`, {
+      method: 'POST',
+      body: JSON.stringify({ threshold: Number(threshold), total_shares: Number(totalShares) }),
+    }),
+  unsealQuorumShare: (orgId, share) =>
+    http(`/v1/organizations/${orgId}/system/quorum/unseal`, {
+      method: 'POST',
+      body: JSON.stringify({ share }),
+    }),
+  sealQuorum: (orgId) =>
+    http(`/v1/organizations/${orgId}/system/quorum/seal`, { method: 'POST' }),
 };

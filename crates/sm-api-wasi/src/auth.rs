@@ -417,6 +417,26 @@ pub async fn record_audit(
     Ok(())
 }
 
+/// Build the deterministic canonical string hashed into `audit_events.event_hash`.
+pub fn canonical_audit_payload(event: &AuditEvent) -> String {
+    format!(
+        "{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        event.event_id,
+        event.occurred_at.as_microsecond(),
+        event.organization_id,
+        event.subject_id,
+        event.actor_id,
+        event.request_id,
+        event.action,
+        event.decision.as_str(),
+        event.phase.as_str(),
+        event.outcome,
+        event.client_ip.as_deref().unwrap_or(""),
+        event.mtls_thumbprint.as_deref().unwrap_or(""),
+        event.trace_id.as_deref().unwrap_or(""),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn record_audit_with_forensics(
     conn: &mut Connection,
@@ -439,19 +459,11 @@ pub async fn record_audit_with_forensics(
 ) -> Result<AuditEvent, SmError> {
     let prev_hash = AuditRepo.latest_hash(conn, organization_id).await?;
     let event_id = AuditEventId::new();
-    let occurred_at = Timestamp::now();
-    let canonical = format!(
-        "{event_id}|{occurred_at}|{:?}|{subject_id}|{actor_id}|{request_id}|{action}|{}|{}|{outcome}|{}|{}|{}",
-        organization_id,
-        decision.as_str(),
-        phase.as_str(),
-        client_ip.as_deref().unwrap_or(""),
-        mtls_thumbprint.as_deref().unwrap_or(""),
-        trace_id.as_deref().unwrap_or(""),
-    );
-    let event_hash = compute_audit_hash(&prev_hash, &canonical);
+    // Truncate to microsecond precision to match PostgreSQL TIMESTAMPTZ round-trip exactly
+    let now = Timestamp::now();
+    let occurred_at = Timestamp::from_microsecond(now.as_microsecond()).unwrap_or(now);
 
-    let event = AuditEvent {
+    let mut event = AuditEvent {
         event_id,
         schema_version: 2,
         occurred_at,
@@ -471,9 +483,11 @@ pub async fn record_audit_with_forensics(
         client_ip,
         mtls_thumbprint,
         trace_id,
-        prev_hash,
-        event_hash,
+        prev_hash: prev_hash.clone(),
+        event_hash: String::new(),
     };
+    let canonical = canonical_audit_payload(&event);
+    event.event_hash = compute_audit_hash(&prev_hash, &canonical);
 
     AuditRepo.record_event(conn, &event).await?;
     metrics().record_audit_event_written();

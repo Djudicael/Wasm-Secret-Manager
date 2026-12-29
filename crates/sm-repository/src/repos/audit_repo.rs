@@ -115,19 +115,34 @@ impl AuditRepo {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_events(
         &self,
         conn: &mut Connection,
         org_id: OrganizationId,
         action_filter: Option<&str>,
+        decision_filter: Option<&str>,
+        actor_filter: Option<&str>,
+        trace_filter: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<AuditEvent>, i64), SmError> {
         let oid = org_id.as_uuid();
         let count_row = conn
             .query_one_params(
-                "SELECT COUNT(*) FROM audit_events WHERE organization_id = $1 AND ($2::text IS NULL OR action = $2)",
-                &[&oid, &action_filter],
+                "SELECT COUNT(*) FROM audit_events \
+                 WHERE organization_id = $1 \
+                   AND ($2::text IS NULL OR action = $2) \
+                   AND ($3::text IS NULL OR decision = $3) \
+                   AND ($4::text IS NULL OR actor_id = $4) \
+                   AND ($5::text IS NULL OR trace_id = $5)",
+                &[
+                    &oid,
+                    &action_filter,
+                    &decision_filter,
+                    &actor_filter,
+                    &trace_filter,
+                ],
             )
             .await
             .map_err(mapper::pg_err)?
@@ -135,11 +150,27 @@ impl AuditRepo {
         let total = mapper::i64_(&count_row, 0)?;
 
         let sql = format!(
-            "SELECT {AUDIT_COLS} FROM audit_events WHERE organization_id = $1 AND ($2::text IS NULL OR action = $2) \
-             ORDER BY occurred_at DESC LIMIT $3 OFFSET $4"
+            "SELECT {AUDIT_COLS} FROM audit_events \
+             WHERE organization_id = $1 \
+               AND ($2::text IS NULL OR action = $2) \
+               AND ($3::text IS NULL OR decision = $3) \
+               AND ($4::text IS NULL OR actor_id = $4) \
+               AND ($5::text IS NULL OR trace_id = $5) \
+             ORDER BY occurred_at DESC LIMIT $6 OFFSET $7"
         );
         let res = conn
-            .query_params(&sql, &[&oid, &action_filter, &limit, &offset])
+            .query_params(
+                &sql,
+                &[
+                    &oid,
+                    &action_filter,
+                    &decision_filter,
+                    &actor_filter,
+                    &trace_filter,
+                    &limit,
+                    &offset,
+                ],
+            )
             .await
             .map_err(mapper::pg_err)?;
         let items = res

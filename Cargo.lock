@@ -1712,7 +1712,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sm-admin-wasi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "sm-wasi-http",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "sm-api-wasi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "sm-authn-oidc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "sm-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "sm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "sm-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "sm-dev"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "sm-integration-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "sm-migrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tokio",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "sm-repository"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde_json",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "sm-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "jiff",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "sm-wasi-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-concurrency",

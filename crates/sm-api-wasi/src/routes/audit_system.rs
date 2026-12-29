@@ -1,6 +1,6 @@
 //! Tenant-scoped audit query and system lock/seal control endpoints.
 
-use crate::auth::{AuthenticatedCaller, authorize_in_org, record_audit};
+use crate::auth::{AuthenticatedCaller, authorize_in_org, canonical_audit_payload, record_audit};
 use crate::error::ApiError;
 use crate::observability::{deliver_signed_webhook, validate_webhook_url};
 use crate::state::AppState;
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sm_core::validation::validate_slug;
 use sm_core::*;
+use sm_crypto::compute_audit_hash;
 use sm_repository::{AuditRepo, SystemRepo, with_tenant_tx};
 use uuid::Uuid;
 
@@ -63,6 +64,9 @@ pub fn router() -> Router<AppState> {
 #[derive(Deserialize)]
 struct AuditQuery {
     action: Option<String>,
+    decision: Option<String>,
+    actor_id: Option<String>,
+    trace_id: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -122,8 +126,26 @@ async fn list_audit_events(
             None,
         )
         .await?;
+        let action_f = q.action.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let decision_f = q
+            .decision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "allow" | "deny"));
+        let actor_f = q
+            .actor_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let trace_f = q
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         AuditRepo
-            .list_events(&mut conn, org_id, q.action.as_deref(), limit, offset)
+            .list_events(
+                &mut conn, org_id, action_f, decision_f, actor_f, trace_f, limit, offset,
+            )
             .await
     })?;
 
@@ -160,11 +182,22 @@ async fn verify_audit_chain(
     let mut valid = true;
     let mut expected_prev = "genesis".to_string();
     let mut broken_at: Option<String> = None;
+    let mut broken_reason: Option<&'static str> = None;
     for ev in &events {
         if ev.event_hash.is_empty() || ev.prev_hash != expected_prev {
             valid = false;
             broken_at = Some(ev.event_id.to_string());
+            broken_reason = Some("prev_hash_mismatch");
             break;
+        }
+        if ev.schema_version >= 2 {
+            let recomputed = compute_audit_hash(&ev.prev_hash, &canonical_audit_payload(ev));
+            if recomputed != ev.event_hash {
+                valid = false;
+                broken_at = Some(ev.event_id.to_string());
+                broken_reason = Some("payload_hash_tampered");
+                break;
+            }
         }
         expected_prev = ev.event_hash.clone();
     }
@@ -172,8 +205,10 @@ async fn verify_audit_chain(
     Ok(Json(json!({
         "valid": valid,
         "checked_events": events.len(),
+        "cryptographic_recomputation": true,
         "latest_hash": events.last().map(|e| e.event_hash.as_str()).unwrap_or("genesis"),
         "broken_at": broken_at,
+        "broken_reason": broken_reason,
     })))
 }
 

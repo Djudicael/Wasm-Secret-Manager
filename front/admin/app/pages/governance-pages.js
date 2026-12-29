@@ -185,6 +185,8 @@ class LeasesPage extends BaseComponent {
       engDestinations: 'https://api.github.com',
       engMethods: 'GET,POST',
       engAuthMode: 'bearer',
+      engTokenEndpoint: 'https://auth.example.internal/oidc/token',
+      engOauthScope: 'api.read',
       roleEngineId: '',
       roleName: '',
       roleDefaultTtl: 300,
@@ -232,7 +234,15 @@ class LeasesPage extends BaseComponent {
   async _createEngine(e) {
     e.preventDefault();
     const orgId = appStore.state.orgId;
-    const { engName, engType, engDestinations, engMethods, engAuthMode } = this._state;
+    const {
+      engName,
+      engType,
+      engDestinations,
+      engMethods,
+      engAuthMode,
+      engTokenEndpoint,
+      engOauthScope,
+    } = this._state;
     const allowed_destinations = engDestinations.split(',').map((s) => s.trim()).filter(Boolean);
     const config_metadata =
       engType === 'http_typed_connector'
@@ -240,7 +250,12 @@ class LeasesPage extends BaseComponent {
             allowed_methods: engMethods.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
             auth_mode: engAuthMode,
           }
-        : {};
+        : engType === 'oauth_client'
+          ? {
+              token_endpoint: engTokenEndpoint.trim(),
+              scope: engOauthScope.trim(),
+            }
+          : {};
     try {
       await api.createEngine(orgId, {
         name: engName.trim(),
@@ -355,23 +370,40 @@ class LeasesPage extends BaseComponent {
                   <select class="input" @change=${(e) => this.setState({ engType: e.target.value })}>
                     <option value="http_typed_connector" ?selected=${this._state.engType === 'http_typed_connector'}>http_typed_connector</option>
                     <option value="postgres_readonly" ?selected=${this._state.engType === 'postgres_readonly'}>postgres_readonly</option>
+                    <option value="oauth_client" ?selected=${this._state.engType === 'oauth_client'}>oauth_client (OAuth2)</option>
                   </select>
                 </div>
                 <div class="form-row" style="margin:0; min-width:210px;">
                   <label>Allowed Destinations</label>
                   <input class="input" .value=${this._state.engDestinations} @input=${(e) => this.setState({ engDestinations: e.target.value })} />
                 </div>
-                <div class="form-row" style="margin:0; width:120px;">
-                  <label>Methods</label>
-                  <input class="input" .value=${this._state.engMethods} @input=${(e) => this.setState({ engMethods: e.target.value })} />
-                </div>
-                <div class="form-row" style="margin:0;">
-                  <label>Auth Mode</label>
-                  <select class="input" @change=${(e) => this.setState({ engAuthMode: e.target.value })}>
-                    <option value="bearer">Bearer</option>
-                    <option value="x-api-key">X-API-Key</option>
-                  </select>
-                </div>
+                ${this._state.engType === 'http_typed_connector'
+                  ? html`
+                      <div class="form-row" style="margin:0; width:120px;">
+                        <label>Methods</label>
+                        <input class="input" .value=${this._state.engMethods} @input=${(e) => this.setState({ engMethods: e.target.value })} />
+                      </div>
+                      <div class="form-row" style="margin:0;">
+                        <label>Auth Mode</label>
+                        <select class="input" @change=${(e) => this.setState({ engAuthMode: e.target.value })}>
+                          <option value="bearer">Bearer</option>
+                          <option value="x-api-key">X-API-Key</option>
+                        </select>
+                      </div>
+                    `
+                  : ''}
+                ${this._state.engType === 'oauth_client'
+                  ? html`
+                      <div class="form-row" style="margin:0; min-width:230px;">
+                        <label>OAuth2 Token Endpoint</label>
+                        <input class="input" .value=${this._state.engTokenEndpoint} @input=${(e) => this.setState({ engTokenEndpoint: e.target.value })} />
+                      </div>
+                      <div class="form-row" style="margin:0; width:140px;">
+                        <label>Scope</label>
+                        <input class="input" .value=${this._state.engOauthScope} @input=${(e) => this.setState({ engOauthScope: e.target.value })} />
+                      </div>
+                    `
+                  : ''}
                 <button class="btn btn-primary" type="submit">Create Engine</button>
               </form>
             </div>
@@ -674,7 +706,18 @@ class PoliciesPage extends BaseComponent {
 class AuditPage extends BaseComponent {
   constructor() {
     super();
-    this._state = { loading: false, events: [], verification: null };
+    this._state = {
+      loading: false,
+      tab: 'log',
+      events: [],
+      total: 0,
+      checkpoints: [],
+      verification: null,
+      filterAction: '',
+      filterDecision: '',
+      filterActor: '',
+      filterTrace: '',
+    };
   }
 
   connectedCallback() {
@@ -694,16 +737,44 @@ class AuditPage extends BaseComponent {
     if (!orgId) return;
     this.setState({ loading: true });
     try {
-      const [res, verification] = await Promise.all([
-        api.listAudit(orgId, this.signal),
+      const filters = {
+        action: this._state.filterAction,
+        decision: this._state.filterDecision,
+        actor_id: this._state.filterActor,
+        trace_id: this._state.filterTrace,
+      };
+      const [res, verification, checkpointsRes] = await Promise.all([
+        api.listAudit(orgId, filters, this.signal),
         api.verifyAuditChain(orgId, this.signal).catch(() => null),
+        api.listAuditCheckpoints(orgId, this.signal).catch(() => ({ items: [] })),
       ]);
-      this.setState({ loading: false, events: res.items || [], verification });
+      this.setState({
+        loading: false,
+        events: res.items || [],
+        total: res.total || 0,
+        verification,
+        checkpoints: checkpointsRes.items || [],
+      });
     } catch (err) {
       if (err.name === 'AbortError') return;
       appStore.toast(err.message, 'error');
       this.setState({ loading: false });
     }
+  }
+
+  _applyFilters(e) {
+    e.preventDefault();
+    this._load();
+  }
+
+  _resetFilters() {
+    this.setState({
+      filterAction: '',
+      filterDecision: '',
+      filterActor: '',
+      filterTrace: '',
+    });
+    this._load();
   }
 
   async _signCheckpoint() {
@@ -737,56 +808,152 @@ class AuditPage extends BaseComponent {
   }
 
   template() {
-    const { events, verification, loading } = this._state;
+    const { events, total, checkpoints, verification, loading, tab } = this._state;
     return html`
       <div class="page-header">
         <div>
           <h1>Audit Trail</h1>
-          <p class="page-subtitle">Durable SHA-256 hash-chained admission log. Sensitive operations fail closed if audit persistence is unavailable.</p>
+          <p class="page-subtitle">Durable SHA-256 hash-chained admission log with W3C Trace Context, client IP, and RFC 8705 mTLS thumbprint forensics.</p>
         </div>
-        <div style="display:flex; gap:0.5rem; align-items:center;">
+        <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
           ${verification
             ? html`
                 <span class="badge ${verification.valid ? 'badge-success' : 'badge-danger'}">
                   <span class="status-dot ${verification.valid ? '' : 'danger'}"></span>
                   ${verification.valid
-                    ? `Chain verified · ${verification.checked_events} events`
-                    : `Chain broken at ${verification.broken_at}`}
+                    ? `SHA-256 verified · ${verification.checked_events} events`
+                    : `Tampered at ${verification.broken_at} (${verification.broken_reason || 'mismatch'})`}
                 </span>
               `
-            : html`<span class="badge badge-success">${events.length} events</span>`}
+            : html`<span class="badge badge-success">${total} events</span>`}
           <button class="btn" @click=${() => this._signCheckpoint()}>Sign Checkpoint</button>
           <button class="btn" @click=${() => this._exportSiem()}>Export SIEM</button>
         </div>
       </div>
 
       <div class="tabs">
-        <span class="tab active">Admission Log</span>
-        <span class="tab">Integrity Chain</span>
+        <span class="tab ${tab === 'log' ? 'active' : ''}" style="cursor:pointer;" @click=${() => this.setState({ tab: 'log' })}>
+          Admission Log (${total})
+        </span>
+        <span class="tab ${tab === 'chain' ? 'active' : ''}" style="cursor:pointer;" @click=${() => this.setState({ tab: 'chain' })}>
+          Integrity Chain &amp; Checkpoints (${checkpoints.length})
+        </span>
       </div>
 
-      <div class="table-wrap">
-        ${loading ? html`<div role="status" class="muted" style="padding:1rem;">Loading audit events…</div>` : ''}
-        <table class="table">
-          <thead>
-            <tr><th>Timestamp</th><th>Action</th><th>Decision</th><th>Outcome</th><th>Actor</th><th>Chain Hash</th></tr>
-          </thead>
-          <tbody>
-            ${events.map(
-              (ev) => html`
-                <tr>
-                  <td class="mono muted">${ev.occurred_at}</td>
-                  <td class="mono"><strong>${ev.action}</strong></td>
-                  <td><span class="badge ${ev.decision === 'allow' ? 'badge-success' : 'badge-danger'}">${ev.decision}</span></td>
-                  <td>${ev.outcome} <span class="muted">(${ev.reason_code})</span></td>
-                  <td class="mono muted">${ev.actor_id}</td>
-                  <td class="mono muted">${(ev.event_hash || '').slice(0, 14)}…</td>
-                </tr>
-              `,
-            )}
-          </tbody>
-        </table>
-      </div>
+      ${tab === 'log'
+        ? html`
+            <div class="card" style="margin-bottom:0.85rem;">
+              <form style="display:flex; gap:0.65rem; flex-wrap:wrap; align-items:flex-end;" @submit=${(e) => this._applyFilters(e)}>
+                <div class="form-row" style="margin:0; min-width:170px;">
+                  <label>Action</label>
+                  <input class="input" placeholder="secret.payload.access" .value=${this._state.filterAction} @input=${(e) => this.setState({ filterAction: e.target.value })} />
+                </div>
+                <div class="form-row" style="margin:0; width:125px;">
+                  <label>Decision</label>
+                  <select class="input" @change=${(e) => this.setState({ filterDecision: e.target.value })}>
+                    <option value="" ?selected=${this._state.filterDecision === ''}>All</option>
+                    <option value="allow" ?selected=${this._state.filterDecision === 'allow'}>Allow</option>
+                    <option value="deny" ?selected=${this._state.filterDecision === 'deny'}>Deny (403)</option>
+                  </select>
+                </div>
+                <div class="form-row" style="margin:0; min-width:160px;">
+                  <label>Actor</label>
+                  <input class="input" placeholder="actor subject" .value=${this._state.filterActor} @input=${(e) => this.setState({ filterActor: e.target.value })} />
+                </div>
+                <div class="form-row" style="margin:0; min-width:190px;">
+                  <label>W3C Trace ID</label>
+                  <input class="input" placeholder="32-hex trace_id" .value=${this._state.filterTrace} @input=${(e) => this.setState({ filterTrace: e.target.value })} />
+                </div>
+                <button class="btn btn-primary" type="submit">Filter</button>
+                <button class="btn" type="button" @click=${() => this._resetFilters()}>Reset</button>
+              </form>
+            </div>
+
+            <div class="table-wrap">
+              ${loading ? html`<div role="status" class="muted" style="padding:1rem;">Loading audit events…</div>` : ''}
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Action</th>
+                    <th>Decision</th>
+                    <th>Outcome</th>
+                    <th>Actor</th>
+                    <th>Source / mTLS</th>
+                    <th>Trace ID</th>
+                    <th>Chain Hash</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${events.map(
+                    (ev) => html`
+                      <tr>
+                        <td class="mono muted" style="font-size:0.78rem;">${ev.occurred_at}</td>
+                        <td class="mono"><strong>${ev.action}</strong></td>
+                        <td><span class="badge ${ev.decision === 'allow' ? 'badge-success' : 'badge-danger'}">${ev.decision}</span></td>
+                        <td>${ev.outcome} <span class="muted">(${ev.reason_code})</span></td>
+                        <td class="mono muted">${ev.actor_id}</td>
+                        <td class="mono muted" style="font-size:0.78rem;">
+                          ${ev.client_ip || '—'}
+                          ${ev.mtls_thumbprint
+                            ? html` <span class="badge badge-info" title=${ev.mtls_thumbprint}>mTLS</span>`
+                            : ''}
+                        </td>
+                        <td class="mono muted" style="font-size:0.78rem;" title=${ev.trace_id || ''}>
+                          ${ev.trace_id ? `${ev.trace_id.slice(0, 12)}…` : '—'}
+                        </td>
+                        <td class="mono muted" style="font-size:0.78rem;">${(ev.event_hash || '').slice(0, 14)}…</td>
+                      </tr>
+                    `,
+                  )}
+                </tbody>
+              </table>
+            </div>
+          `
+        : html`
+            <div class="card">
+              <h2>Cryptographic Chain Integrity</h2>
+              <p class="muted" style="margin:0 0 0.75rem; font-size:0.82rem;">
+                Every event hash is cryptographically recomputed using SHA-256 over canonical fields, previous hash, client IP, mTLS thumbprint, and W3C trace ID.
+              </p>
+              ${verification
+                ? html`
+                    <div style="display:flex; gap:1rem; flex-wrap:wrap; align-items:center;">
+                      <span class="badge ${verification.valid ? 'badge-success' : 'badge-danger'}">
+                        ${verification.valid ? 'VALID' : 'BROKEN'}
+                      </span>
+                      <span class="muted">Checked Events: <strong>${verification.checked_events}</strong></span>
+                      <span class="muted">Latest Hash: <span class="mono">${(verification.latest_hash || '').slice(0, 24)}…</span></span>
+                    </div>
+                  `
+                : html`<p class="muted">Verification unavailable.</p>`}
+            </div>
+
+            <div class="table-wrap">
+              <div style="padding:0.85rem 0.9rem; border-bottom:1px solid var(--border-subtle); font-weight:600; font-size:0.88rem;">
+                Signed HMAC-SHA256 Audit Checkpoints (${checkpoints.length})
+              </div>
+              <table class="table">
+                <thead>
+                  <tr><th>Created</th><th>Events</th><th>Latest Chain Hash</th><th>HMAC-SHA256 Signature</th></tr>
+                </thead>
+                <tbody>
+                  ${checkpoints.length === 0
+                    ? html`<tr><td colspan="4" class="muted">No checkpoints signed yet. Click "Sign Checkpoint" above.</td></tr>`
+                    : checkpoints.map(
+                        (cp) => html`
+                          <tr>
+                            <td class="mono muted">${cp.created_at}</td>
+                            <td><strong>${cp.event_count}</strong></td>
+                            <td class="mono muted">${(cp.latest_event_hash || '').slice(0, 18)}…</td>
+                            <td class="mono">${(cp.checkpoint_signature || '').slice(0, 24)}…</td>
+                          </tr>
+                        `,
+                      )}
+                </tbody>
+              </table>
+            </div>
+          `}
     `;
   }
 }
@@ -794,7 +961,15 @@ class AuditPage extends BaseComponent {
 class SystemPage extends BaseComponent {
   constructor() {
     super();
-    this._state = { seal: null, reason: '' };
+    this._state = {
+      seal: null,
+      quorum: null,
+      reason: '',
+      quorumThreshold: 3,
+      quorumTotal: 5,
+      unsealShare: '',
+      generatedShares: [],
+    };
   }
 
   connectedCallback() {
@@ -804,8 +979,11 @@ class SystemPage extends BaseComponent {
 
   async _load() {
     try {
-      const seal = await api.getSealStatus(this.signal);
-      this.setState({ seal });
+      const [seal, quorum] = await Promise.all([
+        api.getSealStatus(this.signal),
+        api.getQuorumStatus(this.signal).catch(() => null),
+      ]);
+      this.setState({ seal, quorum });
     } catch (err) {
       if (err.name === 'AbortError') return;
       appStore.toast(err.message, 'error');
@@ -847,14 +1025,57 @@ class SystemPage extends BaseComponent {
     }
   }
 
+  async _initQuorum(e) {
+    e.preventDefault();
+    const orgId = appStore.state.orgId;
+    if (!orgId) return;
+    try {
+      const res = await api.initQuorum(orgId, this._state.quorumThreshold, this._state.quorumTotal);
+      this.setState({ quorum: res.status, generatedShares: res.shares || [] });
+      appStore.toast('Shamir quorum initialized — store generated shares securely offline', 'success');
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _submitShare(e) {
+    e.preventDefault();
+    const orgId = appStore.state.orgId;
+    if (!orgId || !this._state.unsealShare.trim()) return;
+    try {
+      const quorum = await api.unsealQuorumShare(orgId, this._state.unsealShare.trim());
+      this.setState({ quorum, unsealShare: '' });
+      appStore.toast(
+        quorum.sealed
+          ? `Share accepted (${quorum.progress}/${quorum.threshold})`
+          : 'Quorum threshold reached — KMS unsealed',
+        'success',
+      );
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
+  async _sealQuorum() {
+    const orgId = appStore.state.orgId;
+    if (!orgId) return;
+    try {
+      const quorum = await api.sealQuorum(orgId);
+      this.setState({ quorum, generatedShares: [] });
+      appStore.toast('Quorum KMS sealed and root KEK zeroized in memory', 'warning');
+    } catch (err) {
+      appStore.toast(err.message, 'error');
+    }
+  }
+
   template() {
-    const { seal } = this._state;
+    const { seal, quorum, generatedShares } = this._state;
     const isReady = seal?.state === 'ready';
     return html`
       <div class="page-header">
         <div>
-          <h1>Seal & KMS Controls</h1>
-          <p class="page-subtitle">Monotonic security epoch, emergency data-plane lock, tenant KEK rotation, and external KMS health verification.</p>
+          <h1>Seal &amp; KMS Controls</h1>
+          <p class="page-subtitle">Monotonic security epoch, emergency data-plane lock, tenant KEK rotation, and autonomous Shamir quorum unseal.</p>
         </div>
       </div>
 
@@ -883,11 +1104,63 @@ class SystemPage extends BaseComponent {
       </div>
 
       <div class="card">
+        <h2>Autonomous Shamir Quorum Unseal (t-of-n)</h2>
+        ${quorum
+          ? html`
+              <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin:0.5rem 0 1rem;">
+                <span class="badge ${quorum.sealed ? 'badge-danger' : 'badge-success'}">
+                  ${quorum.sealed ? 'SEALED' : 'UNSEALED'}
+                </span>
+                <span class="muted">Progress: <strong>${quorum.progress} / ${quorum.threshold}</strong></span>
+                ${quorum.key_fingerprint
+                  ? html`<span class="muted">Fingerprint: <span class="mono">${quorum.key_fingerprint.slice(0, 16)}…</span></span>`
+                  : ''}
+              </div>
+
+              ${generatedShares.length > 0
+                ? html`
+                    <div class="banner" style="margin-bottom:1rem; flex-direction:column; align-items:stretch;">
+                      <div class="banner-title">Generated Shamir Shares (shown once — distribute to operators)</div>
+                      <pre class="mono" style="font-size:0.76rem; white-space:pre-wrap; margin:0.5rem 0;">${generatedShares.join('\n')}</pre>
+                      <button class="btn" style="align-self:flex-end;" @click=${() => this.setState({ generatedShares: [] })}>Dismiss Shares</button>
+                    </div>
+                  `
+                : ''}
+
+              <form style="display:flex; gap:0.65rem; flex-wrap:wrap; align-items:flex-end; margin-bottom:1rem;" @submit=${(e) => this._submitShare(e)}>
+                <div class="form-row" style="margin:0; flex:1; min-width:260px;">
+                  <label>Submit Unseal Share</label>
+                  <input class="input" type="password" placeholder="sm-share-v1:1:..." .value=${this._state.unsealShare} @input=${(e) => this.setState({ unsealShare: e.target.value })} />
+                </div>
+                <button class="btn btn-primary" type="submit">Submit Share</button>
+                <button class="btn btn-danger" type="button" @click=${() => this._sealQuorum()}>Seal &amp; Zeroize</button>
+              </form>
+
+              <form style="display:flex; gap:0.65rem; flex-wrap:wrap; align-items:flex-end;" @submit=${(e) => this._initQuorum(e)}>
+                <div class="form-row" style="margin:0; width:110px;">
+                  <label>Threshold (t)</label>
+                  <input class="input" type="number" min="2" max="15" .value=${this._state.quorumThreshold} @input=${(e) => this.setState({ quorumThreshold: e.target.value })} />
+                </div>
+                <div class="form-row" style="margin:0; width:110px;">
+                  <label>Total Shares (n)</label>
+                  <input class="input" type="number" min="2" max="15" .value=${this._state.quorumTotal} @input=${(e) => this.setState({ quorumTotal: e.target.value })} />
+                </div>
+                <button class="btn" type="submit">Initialize New Quorum</button>
+              </form>
+            `
+          : html`
+              <p class="muted" style="margin:0; font-size:0.82rem;">
+                Quorum unseal is inactive on this instance. Start the API with <span class="mono">SM_KMS_PROVIDER=quorum-unseal</span> to enable autonomous t-of-n memory unsealing.
+              </p>
+            `}
+      </div>
+
+      <div class="card">
         <h2>Tenant Key Encryption Key (KEK) Rotation</h2>
         <p class="muted" style="margin:0 0 1rem; font-size:0.82rem;">
           Re-wrap all active secret version DEKs under the current tenant KEK via KMS without exposing or modifying plaintext.
         </p>
-        <button class="btn" @click=${() => this._rotateKek()}>Rotate Tenant KEK & Re-wrap DEKs</button>
+        <button class="btn" @click=${() => this._rotateKek()}>Rotate Tenant KEK &amp; Re-wrap DEKs</button>
       </div>
     `;
   }
