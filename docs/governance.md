@@ -51,7 +51,9 @@ Open **Governance → Audit Trail** (`/audit`):
 - Switch to the **Integrity Chain & Checkpoints** tab to inspect all signed HMAC-SHA256 checkpoints, create a new checkpoint (**Sign Checkpoint**), or download a full SIEM bundle (**Export SIEM**).
 - Under **Security Overview → Telemetry & Actors** and **Alert Webhooks**, inspect durable `"who did what"` actor rankings (`1h` / `24h` / `7d` / `30d`) and configure real-time **HMAC-SHA256 signed alert webhooks** (`X-SM-Signature-256`).
 
-![Durable Audit Trail console showing hash-chained allow/deny events and Chain verified status](assets/governance/audit-trail.png)
+![Durable Security Telemetry and Top Actors view showing activity breakdown and denials](assets/governance/telemetry-actors.png)
+
+![Durable Audit Trail console showing hash-chained allow/deny events and SHA-256 verified status](assets/governance/audit-trail.png)
 
 ---
 

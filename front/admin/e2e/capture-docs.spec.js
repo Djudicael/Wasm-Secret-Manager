@@ -99,6 +99,12 @@ test.describe('Live WASI 0.3 Secret Manager — E2E & Documentation Screenshots'
     await page.waitForTimeout(300);
     await snap(page, 'getting-started/overview.png');
 
+    // 7b. Live Telemetry & Actors ("Who did what") tab on Overview
+    await page.getByText('Telemetry & Actors').click();
+    await expect(page.getByRole('heading', { name: /Durable Security Telemetry/i })).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    await snap(page, 'governance/telemetry-actors.png');
+
     // 7. IAM & Policies page
     await page.getByRole('link', { name: 'IAM & Policies' }).click();
     await expect(page).toHaveURL(/\/policies$/);
@@ -110,7 +116,7 @@ test.describe('Live WASI 0.3 Secret Manager — E2E & Documentation Screenshots'
     await page.getByRole('link', { name: 'Audit Trail' }).click();
     await expect(page).toHaveURL(/\/audit$/);
     await expect(page.getByText('secret.version.add')).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText(/Chain verified/)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/SHA-256 verified/)).toBeVisible({ timeout: 10_000 });
     await page.waitForTimeout(250);
     await snap(page, 'governance/audit-trail.png');
 

@@ -168,7 +168,7 @@ try {
       SM_KMS_PROVIDER: 'dev-local',
       SM_ENVIRONMENT: 'development',
     },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['ignore', 'ignore', 'inherit'],
   });
   children.push(apiProc);
 
@@ -177,7 +177,7 @@ try {
     'serve', '--addr', `127.0.0.1:${adminPort}`,
     '-W', 'component-model-async=y', '-S', 'p3=y', '-S', 'cli=y',
     ADMIN_WASM,
-  ], { stdio: ['ignore', 'pipe', 'inherit'] });
+  ], { stdio: ['ignore', 'ignore', 'inherit'] });
   children.push(adminProc);
 
   await waitForUrl(`http://127.0.0.1:${apiPort}/health/ready`);
