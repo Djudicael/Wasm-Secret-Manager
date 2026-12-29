@@ -61,8 +61,9 @@ This matrix maps industry security frameworks (**OWASP Secrets Management / ASVS
 | Control | Standard Reference | Implementation | Automated Verification | Status |
 |---|---|---|---|---|
 | Database-enforced multi-tenant isolation | SOC 2 CC6.1 / ISO A.9 | PostgreSQL `FORCE ROW LEVEL SECURITY` on all tenant tables + dedicated `sm_runtime` (`NOSUPERUSER NOBYPASSRLS`) + `with_tenant_tx!` (`set_config('app.organization_id', $1, true)`) | `security_e2e::full_security_and_enterprise_governance_e2e` (real Podman PG 17) | Verified |
-| Tamper-evident durable audit trail | SOC 2 CC7.2 / ISO A.12.4 | SHA-256 hash-chained `audit_events` written inside transaction before sensitive side effects + `/audit-events/verify` integrity endpoint | `security_e2e::full_security_and_enterprise_governance_e2e` | Verified |
+| Tamper-evident durable audit trail | SOC 2 CC7.2 / ISO A.12.4 | 100% of state-changing mutations, reveals, and denials written as SHA-256 hash-chained `audit_events` inside transaction before side effects + `/audit-events/verify` | `security_e2e::full_security_and_enterprise_governance_e2e` | Verified |
 | Signed SIEM audit export | SOC 2 CC7.2 | NDJSON export with HMAC-SHA256 signed checkpoint header/envelope (`POST /v1/organizations/{org}/audit-events/export`) | `security_e2e::full_security_and_enterprise_governance_e2e` | Verified |
+| Real-time & durable security telemetry | SOC 2 CC7.1 / OWASP ASVS V7 | Prometheus `GET /metrics` (optional `SM_METRICS_TOKEN`), durable per-org `GET /v1/organizations/{org}/metrics` ("who did what"), structured `401`/policy logs, `X-Request-Id` correlation | `security_e2e::prometheus_metrics_and_request_id_observability` + `full_security_and_enterprise_governance_e2e` | Verified |
 | Reproducible checksummed release artifacts | Supply Chain / SLSA | `./scripts/package-release.sh` produces `dist/SHA256SUMS.txt` covering WASI components, SQL migrations, WIT contracts, and WCP manifests | `./scripts/package-release.sh` | Verified |
 
 ---

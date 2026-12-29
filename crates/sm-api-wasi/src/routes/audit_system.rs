@@ -22,6 +22,10 @@ pub fn router() -> Router<AppState> {
             "/v1/organizations/{org}/audit-events/verify",
             get(verify_audit_chain),
         )
+        .route(
+            "/v1/organizations/{org}/metrics",
+            get(get_organization_metrics),
+        )
         .route("/v1/system/seal", get(get_seal_status))
         .route("/v1/system/quorum", get(get_quorum_status))
         .route("/v1/organizations/{org}/system/lock", post(lock_system))
@@ -45,6 +49,11 @@ struct AuditQuery {
     action: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    window_hours: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +151,38 @@ async fn verify_audit_chain(
         "latest_hash": events.last().map(|e| e.event_hash.as_str()).unwrap_or("genesis"),
         "broken_at": broken_at,
     })))
+}
+
+async fn get_organization_metrics(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    Query(q): Query<MetricsQuery>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<OrgMetricsSummary>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let window_hours = q.window_hours.unwrap_or(24).clamp(1, 720);
+    let mut conn = state.connect().await?;
+
+    let summary = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::AuditRead,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo
+            .summarize_org_metrics(&mut conn, org_id, window_hours)
+            .await
+    })?;
+
+    Ok(Json(summary))
 }
 
 async fn get_seal_status(

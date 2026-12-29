@@ -977,7 +977,7 @@ async fn end_to_end_rls_crypto_broker_seal_and_audit() {
         assert_eq!(approved["state"], "approved");
 
         // 11f. Signed audit checkpoint + SIEM export + chain verify
-        let (st, _, cp) = send_json(
+        let (st, headers, cp) = send_json(
             &app,
             Method::POST,
             &format!("/v1/organizations/{org_a_id}/audit-events/checkpoint"),
@@ -987,6 +987,23 @@ async fn end_to_end_rls_crypto_broker_seal_and_audit() {
         .await;
         assert_eq!(st, StatusCode::CREATED);
         assert!(!cp["checkpoint_signature"].as_str().unwrap().is_empty());
+        assert!(headers.get("x-request-id").is_some());
+
+        // 11g. Durable organization metrics summary ("who did what" + inventory + action breakdown)
+        let (st, _, org_metrics) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/organizations/{org_a_id}/metrics?window_hours=24"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(org_metrics["total_events"].as_i64().unwrap() > 0);
+        assert!(org_metrics["allowed_events"].as_i64().unwrap() > 0);
+        assert!(org_metrics["denied_events"].as_i64().unwrap() > 0);
+        assert!(!org_metrics["by_action"].as_array().unwrap().is_empty());
+        assert!(!org_metrics["top_actors"].as_array().unwrap().is_empty());
 
         let (st, _, siem) = send_json(
             &app,
@@ -1284,4 +1301,95 @@ async fn rfc8705_mtls_certificate_bound_access_token_enforcement() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn prometheus_metrics_and_request_id_observability() {
+    let sk = SigningKey::from_bytes(&[88u8; 32]);
+    let mut keys = HashMap::new();
+    keys.insert(
+        "test-k1".to_string(),
+        JwkPublicKey::Ed25519(sk.verifying_key()),
+    );
+    let oidc = OidcVerifier::with_static_keys(
+        OidcConfig {
+            primary_issuer: "https://oidc.obs.test".into(),
+            allowed_issuers: vec![],
+            jwks_uri: "https://oidc.obs.test/jwks".into(),
+            expected_audience: "secret-manager".into(),
+        },
+        keys,
+    );
+    let kms = Arc::new(
+        DevLocalKms::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .unwrap(),
+    );
+    let db_config = Arc::new(
+        wasi_pg_client::Config::from_uri("postgresql://sm_runtime:sm_runtime@127.0.0.1:5432/sm")
+            .unwrap(),
+    );
+
+    let app = build_router(AppState {
+        config: Arc::new(AppConfig {
+            metrics_token: Some("scrape-secret-token".into()),
+            ..AppConfig::default()
+        }),
+        db_config,
+        oidc,
+        kms,
+        quorum_kms: None,
+    });
+
+    // 1. Custom X-Request-Id is echoed on /health
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("x-request-id", "trace-obs-42")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("trace-obs-42")
+    );
+
+    // 2. /metrics rejects missing or wrong scrape token when SM_METRICS_TOKEN is set
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. /metrics returns valid Prometheus exposition format with correct token
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", "Bearer scrape-secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("sm_service_info"));
+    assert!(text.contains("sm_http_requests_total"));
+    assert!(text.contains("sm_audit_events_written_total"));
 }

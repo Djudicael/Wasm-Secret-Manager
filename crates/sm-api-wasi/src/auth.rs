@@ -1,6 +1,7 @@
 //! OIDC Bearer extractor, authorization enforcement contract, and durable audit admission.
 
 use crate::error::ApiError;
+use crate::observability::{extract_client_ip, metrics};
 use crate::state::AppState;
 use axum::extract::FromRequestParts;
 use axum::http::header;
@@ -9,7 +10,9 @@ use jiff::Timestamp;
 use sm_authn_oidc::{VerifiedIdentity, verify_certificate_binding};
 use sm_core::*;
 use sm_crypto::compute_audit_hash;
-use sm_repository::{AuditRepo, Connection, IamRepo, OrgRepo, RunGrantRepo, SystemRepo};
+use sm_repository::{
+    AuditRepo, Connection, IamRepo, OrgRepo, RunGrantRepo, SystemRepo, with_tenant_tx,
+};
 
 /// Authenticated caller extracted from `Authorization: Bearer <access_token>`.
 #[derive(Debug, Clone)]
@@ -17,6 +20,8 @@ pub struct AuthenticatedCaller {
     pub identity: VerifiedIdentity,
     pub request_id: String,
     pub idempotency_key: Option<String>,
+    pub client_ip: Option<String>,
+    pub mtls_bound: bool,
 }
 
 impl FromRequestParts<AppState> for AuthenticatedCaller {
@@ -33,12 +38,20 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let client_ip = extract_client_ip(&parts.headers);
 
         let auth_header = parts
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
+                metrics().record_auth_failure("missing_header");
+                tracing::warn!(
+                    request_id = %request_id,
+                    client_ip = client_ip.as_deref().unwrap_or("-"),
+                    reason = "missing_header",
+                    "authentication failed"
+                );
                 ApiError::new(
                     SmError::Unauthenticated("missing Authorization header".into()),
                     &request_id,
@@ -51,6 +64,13 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .ok_or_else(|| {
+                metrics().record_auth_failure("invalid_scheme");
+                tracing::warn!(
+                    request_id = %request_id,
+                    client_ip = client_ip.as_deref().unwrap_or("-"),
+                    reason = "invalid_scheme",
+                    "authentication failed"
+                );
                 ApiError::new(
                     SmError::Unauthenticated("invalid Authorization scheme".into()),
                     &request_id,
@@ -65,11 +85,16 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .map(ToOwned::to_owned);
 
-        let identity = state
-            .oidc
-            .verify_access_token(token)
-            .await
-            .map_err(|e| ApiError::new(e, &request_id))?;
+        let identity = state.oidc.verify_access_token(token).await.map_err(|e| {
+            metrics().record_auth_failure("jwt_invalid");
+            tracing::warn!(
+                request_id = %request_id,
+                client_ip = client_ip.as_deref().unwrap_or("-"),
+                reason = "jwt_invalid",
+                "authentication failed"
+            );
+            ApiError::new(e, &request_id)
+        })?;
 
         let cert_header = parts
             .headers
@@ -88,12 +113,27 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             cert_header,
             verify_header,
         )
-        .map_err(|e| ApiError::new(e, &request_id))?;
+        .map_err(|e| {
+            metrics().record_auth_failure("mtls_binding_failed");
+            tracing::warn!(
+                request_id = %request_id,
+                client_ip = client_ip.as_deref().unwrap_or("-"),
+                subject = %identity.subject,
+                reason = "mtls_binding_failed",
+                "mTLS certificate binding verification failed"
+            );
+            ApiError::new(e, &request_id)
+        })?;
+
+        let mtls_bound = identity.cnf_x5t_s256.is_some();
+        metrics().record_auth_success(mtls_bound);
 
         Ok(Self {
             identity,
             request_id,
             idempotency_key,
+            client_ip,
+            mtls_bound,
         })
     }
 }
@@ -202,13 +242,82 @@ pub async fn authorize_in_org(
         now,
     });
 
-    // 5. Record durable audit admission for sensitive operations and all denials (`[REQ AUD-02]`)
+    // 5. Record metrics, structured decision log, and durable audit admission (`[REQ AUD-02]`)
+    metrics().record_policy_decision(action.as_str(), decision.allowed);
+    let actor = caller
+        .identity
+        .actor_subject
+        .as_deref()
+        .unwrap_or(&caller.identity.subject);
+    if decision.allowed {
+        tracing::info!(
+            request_id = %caller.request_id,
+            org_id = %org_id,
+            subject = %caller.identity.subject,
+            actor = %actor,
+            run_id = ?caller.identity.run_id,
+            action = action.as_str(),
+            decision = "allow",
+            reason_code = decision.reason_code,
+            mtls_bound = caller.mtls_bound,
+            client_ip = caller.client_ip.as_deref().unwrap_or("-"),
+            "authorization decision"
+        );
+    } else {
+        tracing::warn!(
+            request_id = %caller.request_id,
+            org_id = %org_id,
+            subject = %caller.identity.subject,
+            actor = %actor,
+            run_id = ?caller.identity.run_id,
+            action = action.as_str(),
+            decision = "deny",
+            reason_code = decision.reason_code,
+            mtls_bound = caller.mtls_bound,
+            client_ip = caller.client_ip.as_deref().unwrap_or("-"),
+            "authorization denied"
+        );
+    }
+
     let resource_id = target_secret_id
         .map(|s| s.to_string())
         .or_else(|| target_environment_id.map(|e| e.to_string()))
         .or_else(|| target_project_id.map(|p| p.to_string()));
 
-    if !decision.allowed || action.requires_durable_audit() {
+    if !decision.allowed {
+        // Roll back the caller's speculative transaction so no partial mutations survive,
+        // then durably commit the `deny` audit event in its own tenant-scoped transaction
+        // so denials are never lost to transaction rollback (`[REQ AUD-02]`).
+        let _ = conn.rollback().await;
+        let subject_str = principal.principal_id.to_string();
+        let actor_str = caller
+            .identity
+            .actor_subject
+            .as_deref()
+            .unwrap_or(&caller.identity.subject);
+        let _ = with_tenant_tx!(conn, org_id, {
+            record_audit(
+                conn,
+                Some(org_id),
+                &subject_str,
+                actor_str,
+                caller.identity.run_id,
+                &caller.request_id,
+                action.as_str(),
+                resource_id.clone(),
+                version_id,
+                decision.policy_revision,
+                AuditDecision::Deny,
+                AuditPhase::Completed,
+                "denied",
+                decision.reason_code,
+            )
+            .await
+        });
+        return Err(SmError::Forbidden(decision.reason_code.into()));
+    }
+
+    if action.requires_durable_audit() {
         record_audit(
             conn,
             Some(org_id),
@@ -224,21 +333,9 @@ pub async fn authorize_in_org(
             resource_id,
             version_id,
             decision.policy_revision,
-            if decision.allowed {
-                AuditDecision::Allow
-            } else {
-                AuditDecision::Deny
-            },
-            if decision.allowed {
-                AuditPhase::Admitted
-            } else {
-                AuditPhase::Completed
-            },
-            if decision.allowed {
-                "admitted"
-            } else {
-                "denied"
-            },
+            AuditDecision::Allow,
+            AuditPhase::Admitted,
+            "admitted",
             decision.reason_code,
         )
         .await?;
@@ -305,5 +402,7 @@ pub async fn record_audit(
         event_hash,
     };
 
-    AuditRepo.record_event(conn, &event).await
+    AuditRepo.record_event(conn, &event).await?;
+    metrics().record_audit_event_written();
+    Ok(())
 }

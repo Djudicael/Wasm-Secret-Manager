@@ -54,6 +54,12 @@ SM_MTLS_REQUIRE_BOUND_TOKENS=false
 - When an access token contains `cnf.x5t#S256`, `sm-api-wasi` computes `base64url_nopad(SHA-256(DER))` of the forwarded client certificate in pure Rust and compares it in constant time.
 - If `SM_MTLS_TRUST_PROXY_CERT_HEADER=false`, any certificate-bound token is **rejected fail-closed (`401`)** so sender-constrained tokens can never silently downgrade.
 
+## Observability, Metrics, and Request Correlation
+
+- **Prometheus scrape endpoint (`GET /metrics`)**: exposes `sm_service_info`, `sm_kms_quorum_sealed`, `sm_http_requests_total`, `sm_http_request_duration_ms_{sum,count}`, `sm_auth_{success,mtls_bound,failures}_total`, `sm_policy_decisions_total`, `sm_audit_events_written_total`, `sm_secret_reveals_total`, `sm_credential_uses_total`, and `sm_leases_{issued,revoked}_total`. Set `SM_METRICS_TOKEN` in production to require `Authorization: Bearer <token>` on `/metrics`.
+- **Durable per-organization metrics (`GET /v1/organizations/{org}/metrics?window_hours=24`)**: queries PostgreSQL under `FORCE RLS` (`AuditRead` permission) to return activity totals, allow/deny action breakdowns, active secrets/leases/grants/approvals, and top actors ("who did what") even across WASI scale-to-zero restarts.
+- **Structured logs & `X-Request-Id`**: every HTTP response echoes `X-Request-Id` (preserving caller trace IDs or generating a UUIDv7), and structured tracing logs record request latency, client IP, `mtls_bound`, auth failures (`401`), and RBAC/ABAC policy decisions without ever logging tokens, certificates, or secret payloads.
+
 ## Wasm-Cloud-Platform Manifests (`deploy/wcp/`)
 
 Two WASI 0.3 components are deployed per environment:

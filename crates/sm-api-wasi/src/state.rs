@@ -36,6 +36,7 @@ pub struct AppConfig {
     pub environment: String,
     pub max_payload_bytes: usize,
     pub cors_allowed_origins: Vec<String>,
+    pub metrics_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -66,6 +67,7 @@ impl Default for AppConfig {
             environment: "development".into(),
             max_payload_bytes: 65_536,
             cors_allowed_origins: vec![],
+            metrics_token: None,
         }
     }
 }
@@ -163,6 +165,10 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .collect();
+        let metrics_token = std::env::var("SM_METRICS_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Ok(Self {
             database_url,
@@ -190,6 +196,7 @@ impl AppConfig {
             environment,
             max_payload_bytes,
             cors_allowed_origins,
+            metrics_token,
         })
     }
 }

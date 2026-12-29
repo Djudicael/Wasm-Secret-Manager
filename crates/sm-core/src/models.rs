@@ -315,19 +315,26 @@ impl Permission {
     pub fn requires_durable_audit(&self) -> bool {
         matches!(
             self,
-            Self::SecretPayloadAccess
+            Self::SecretCreate
+                | Self::SecretPayloadAccess
                 | Self::CredentialUse
                 | Self::SecretVersionAdd
+                | Self::SecretVersionDisable
+                | Self::SecretVersionEnable
                 | Self::SecretVersionDestroy
                 | Self::SecretAliasUpdate
                 | Self::SecretRotate
+                | Self::EngineConfigure
+                | Self::RoleManage
                 | Self::LeaseIssue
+                | Self::LeaseRenew
                 | Self::LeaseRevoke
                 | Self::PolicyManage
                 | Self::PolicyDelegate
+                | Self::AuditExport
+                | Self::KeyConfigure
                 | Self::KeyRotate
                 | Self::KeySeal
-                | Self::AuditExport
         )
     }
 }
@@ -841,4 +848,37 @@ pub struct AuditCheckpoint {
     pub checkpoint_signature: String,
     pub created_by: PrincipalId,
     pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionMetric {
+    pub action: String,
+    pub allowed: i64,
+    pub denied: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorMetric {
+    pub actor_id: String,
+    pub total_events: i64,
+    pub denied_events: i64,
+    pub last_seen_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrgMetricsSummary {
+    pub organization_id: OrganizationId,
+    pub window_hours: i32,
+    pub total_events: i64,
+    pub allowed_events: i64,
+    pub denied_events: i64,
+    pub secret_reveals: i64,
+    pub credential_uses: i64,
+    pub leases_issued: i64,
+    pub active_secrets: i64,
+    pub active_leases: i64,
+    pub active_run_grants: i64,
+    pub pending_approvals: i64,
+    pub by_action: Vec<ActionMetric>,
+    pub top_actors: Vec<ActorMetric>,
 }

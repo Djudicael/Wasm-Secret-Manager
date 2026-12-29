@@ -5,11 +5,15 @@ use wasi_pg_client::{PgError, QueryResult, Row, ToSql};
 
 pub struct Connection {
     inner: wasi_pg_client::Connection,
+    in_tx: bool,
 }
 
 impl Connection {
     pub fn from_pg_client(conn: wasi_pg_client::Connection) -> Self {
-        Self { inner: conn }
+        Self {
+            inner: conn,
+            in_tx: false,
+        }
     }
 
     pub async fn connect(config: &wasi_pg_client::Config) -> Result<Self, SmError> {
@@ -58,6 +62,7 @@ impl Connection {
 
     pub async fn begin(&mut self) -> Result<(), PgError> {
         self.inner.execute("BEGIN").await?;
+        self.in_tx = true;
         Ok(())
     }
 
@@ -75,6 +80,7 @@ impl Connection {
     }
 
     pub async fn commit(&mut self) -> Result<(), PgError> {
+        self.in_tx = false;
         let res = self.inner.execute("COMMIT").await?;
         if res.command_tag().as_str().eq_ignore_ascii_case("ROLLBACK") {
             return Err(PgError::InvalidState(
@@ -85,6 +91,10 @@ impl Connection {
     }
 
     pub async fn rollback(&mut self) -> Result<(), PgError> {
+        if !self.in_tx {
+            return Ok(());
+        }
+        self.in_tx = false;
         self.inner.execute("ROLLBACK").await?;
         Ok(())
     }

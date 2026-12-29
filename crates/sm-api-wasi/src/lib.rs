@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod observability;
 pub mod routes;
 pub mod state;
 
@@ -54,9 +55,14 @@ pub fn build_router(state: AppState) -> Router {
                 HeaderName::from_static("idempotency-key"),
                 HeaderName::from_static("if-match"),
             ])
+            .expose_headers([HeaderName::from_static("x-request-id")])
     };
 
     Router::new()
+        .route(
+            "/metrics",
+            axum::routing::get(observability::prometheus_metrics_handler),
+        )
         .merge(routes::health::router())
         .merge(routes::orgs::router())
         .merge(routes::secrets::router())
@@ -68,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
         .layer(DefaultBodyLimit::max(1024 * 1024)) // 1 MiB global ceiling
         .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn(observability::observability_middleware))
         .layer(cors)
 }
 

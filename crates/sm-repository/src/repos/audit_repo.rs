@@ -160,4 +160,116 @@ impl AuditRepo {
             .map_err(mapper::pg_err)?;
         res.into_rows().iter().map(Self::map_row).collect()
     }
+
+    /// Aggregate durable per-organization activity, audit decisions, inventory, and top actors.
+    pub async fn summarize_org_metrics(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        window_hours: i32,
+    ) -> Result<OrgMetricsSummary, SmError> {
+        let oid = org_id.as_uuid();
+        let now = jiff::Timestamp::now();
+        let since = jiff::Timestamp::from_second(now.as_second() - i64::from(window_hours) * 3600)
+            .unwrap_or(now);
+
+        let totals_row = conn
+            .query_one_params(
+                "SELECT \
+                   COUNT(*)::bigint, \
+                   COUNT(*) FILTER (WHERE decision = 'allow')::bigint, \
+                   COUNT(*) FILTER (WHERE decision = 'deny')::bigint, \
+                   COUNT(*) FILTER (WHERE action = 'secret.payload.access' AND decision = 'allow')::bigint, \
+                   COUNT(*) FILTER (WHERE action = 'credential.use' AND decision = 'allow')::bigint, \
+                   COUNT(*) FILTER (WHERE action = 'lease.issue' AND decision = 'allow')::bigint \
+                 FROM audit_events \
+                 WHERE organization_id = $1 AND occurred_at >= $2",
+                &[&oid, &since],
+            )
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::Internal("audit metrics totals failed".into()))?;
+
+        let inv_row = conn
+            .query_one_params(
+                "SELECT \
+                   (SELECT COUNT(*)::bigint FROM secrets WHERE organization_id = $1), \
+                   (SELECT COUNT(*)::bigint FROM leases WHERE organization_id = $1 AND state = 'active'), \
+                   (SELECT COUNT(*)::bigint FROM run_grants WHERE organization_id = $1 AND state = 'active' AND expires_at > NOW()), \
+                   (SELECT COUNT(*)::bigint FROM approval_requests WHERE organization_id = $1 AND state = 'pending' AND expires_at > NOW())",
+                &[&oid],
+            )
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::Internal("org inventory metrics failed".into()))?;
+
+        let action_rows = conn
+            .query_params(
+                "SELECT \
+                   action, \
+                   COUNT(*) FILTER (WHERE decision = 'allow')::bigint, \
+                   COUNT(*) FILTER (WHERE decision = 'deny')::bigint \
+                 FROM audit_events \
+                 WHERE organization_id = $1 AND occurred_at >= $2 \
+                 GROUP BY action \
+                 ORDER BY COUNT(*) DESC, action ASC \
+                 LIMIT 25",
+                &[&oid, &since],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+
+        let mut by_action = Vec::new();
+        for row in action_rows.into_rows() {
+            by_action.push(ActionMetric {
+                action: mapper::string(&row, 0)?,
+                allowed: mapper::i64_(&row, 1)?,
+                denied: mapper::i64_(&row, 2)?,
+            });
+        }
+
+        let actor_rows = conn
+            .query_params(
+                "SELECT \
+                   actor_id, \
+                   COUNT(*)::bigint, \
+                   COUNT(*) FILTER (WHERE decision = 'deny')::bigint, \
+                   MAX(occurred_at) \
+                 FROM audit_events \
+                 WHERE organization_id = $1 AND occurred_at >= $2 \
+                 GROUP BY actor_id \
+                 ORDER BY COUNT(*) DESC, MAX(occurred_at) DESC \
+                 LIMIT 20",
+                &[&oid, &since],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+
+        let mut top_actors = Vec::new();
+        for row in actor_rows.into_rows() {
+            top_actors.push(ActorMetric {
+                actor_id: mapper::string(&row, 0)?,
+                total_events: mapper::i64_(&row, 1)?,
+                denied_events: mapper::i64_(&row, 2)?,
+                last_seen_at: mapper::ts(&row, 3)?,
+            });
+        }
+
+        Ok(OrgMetricsSummary {
+            organization_id: org_id,
+            window_hours,
+            total_events: mapper::i64_(&totals_row, 0)?,
+            allowed_events: mapper::i64_(&totals_row, 1)?,
+            denied_events: mapper::i64_(&totals_row, 2)?,
+            secret_reveals: mapper::i64_(&totals_row, 3)?,
+            credential_uses: mapper::i64_(&totals_row, 4)?,
+            leases_issued: mapper::i64_(&totals_row, 5)?,
+            active_secrets: mapper::i64_(&inv_row, 0)?,
+            active_leases: mapper::i64_(&inv_row, 1)?,
+            active_run_grants: mapper::i64_(&inv_row, 2)?,
+            pending_approvals: mapper::i64_(&inv_row, 3)?,
+            by_action,
+            top_actors,
+        })
+    }
 }

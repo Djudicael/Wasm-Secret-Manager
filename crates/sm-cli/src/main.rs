@@ -98,7 +98,7 @@ async fn run_cli(args: Vec<String>) -> Result<ExitCode> {
         "health" => {
             let client = Client::new();
             let base = api_base_url();
-            let resp = client.get(format!("{base}/v1/readyz")).send().await?;
+            let resp = client.get(format!("{base}/health/ready")).send().await?;
             let status = resp.status();
             let text = resp.text().await?;
             println!("{text}");
