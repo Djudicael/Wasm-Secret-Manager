@@ -21,6 +21,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  security:
+    name: Supply-chain security & license audit (cargo-deny)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny
+
+      - name: Run cargo-deny security and policy checks
+        run: cargo deny --locked check advisories bans licenses sources
+
   validate:
     name: Validate workspace, WASI 0.3 components, and CLI
     runs-on: ubuntu-latest
@@ -58,10 +80,11 @@ jobs:
       - name: Clippy (native workspace)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Unit & mTLS tests
+      - name: Unit, mTLS & observability tests
         run: |
           cargo test --locked --workspace --exclude sm-integration-tests
           cargo test --locked -p sm-integration-tests rfc8705_mtls
+          cargo test --locked -p sm-integration-tests prometheus_metrics_and_request_id_observability
 
       - name: Compile WASI 0.3 components (sm-api-wasi, sm-admin-wasi)
         run: cargo build --locked -p sm-api-wasi -p sm-admin-wasi --target wasm32-wasip3 --profile wasi-release
@@ -98,6 +121,7 @@ jobs:
   release_bundle:
     name: Package and publish release artifacts & GHCR WASI components
     needs:
+      - security
       - validate
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest

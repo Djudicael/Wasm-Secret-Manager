@@ -128,10 +128,19 @@ export const api = {
   reconcileLeases: (orgId) =>
     http(`/v1/organizations/${orgId}/leases/reconcile`, { method: 'POST' }),
 
-  // Audit & System Seal
+  // Audit, Telemetry, Webhooks & System Seal
   listAudit: (orgId, signal) => http(`/v1/organizations/${orgId}/audit-events`, { signal }),
   verifyAuditChain: (orgId, signal) =>
     http(`/v1/organizations/${orgId}/audit-events/verify`, { signal }),
+  getOrgMetrics: (orgId, windowHours = 24, signal) =>
+    http(`/v1/organizations/${orgId}/metrics?window_hours=${windowHours}`, { signal }),
+  listWebhooks: (orgId, signal) => http(`/v1/organizations/${orgId}/webhooks`, { signal }),
+  createWebhook: (orgId, body) =>
+    http(`/v1/organizations/${orgId}/webhooks`, { method: 'POST', body: JSON.stringify(body) }),
+  deleteWebhook: (orgId, webhookId) =>
+    http(`/v1/organizations/${orgId}/webhooks/${webhookId}`, { method: 'DELETE' }),
+  testWebhook: (orgId, webhookId) =>
+    http(`/v1/organizations/${orgId}/webhooks/${webhookId}/test`, { method: 'POST' }),
   createAuditCheckpoint: (orgId) =>
     http(`/v1/organizations/${orgId}/audit-events/checkpoint`, { method: 'POST' }),
   listAuditCheckpoints: (orgId, signal) =>

@@ -52,10 +52,14 @@ pub fn build_router(state: AppState) -> Router {
                 header::AUTHORIZATION,
                 header::CONTENT_TYPE,
                 HeaderName::from_static("x-request-id"),
+                HeaderName::from_static("traceparent"),
                 HeaderName::from_static("idempotency-key"),
                 HeaderName::from_static("if-match"),
             ])
-            .expose_headers([HeaderName::from_static("x-request-id")])
+            .expose_headers([
+                HeaderName::from_static("x-request-id"),
+                HeaderName::from_static("traceparent"),
+            ])
     };
 
     Router::new()

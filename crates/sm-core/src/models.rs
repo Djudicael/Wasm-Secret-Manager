@@ -739,6 +739,12 @@ pub struct AuditEvent {
     pub phase: AuditPhase,
     pub outcome: String,
     pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtls_thumbprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     pub prev_hash: String,
     pub event_hash: String,
 }
@@ -881,4 +887,16 @@ pub struct OrgMetricsSummary {
     pub pending_approvals: i64,
     pub by_action: Vec<ActionMetric>,
     pub top_actors: Vec<ActorMetric>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookSubscription {
+    pub organization_id: OrganizationId,
+    pub webhook_id: WebhookId,
+    pub name: String,
+    pub endpoint_url: String,
+    pub event_patterns: Vec<String>,
+    pub enabled: bool,
+    pub created_by: PrincipalId,
+    pub created_at: Timestamp,
 }

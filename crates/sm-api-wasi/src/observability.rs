@@ -1,20 +1,30 @@
-//! Lightweight, zero-dependency Prometheus / OpenMetrics registry and HTTP structured
-//! request observability middleware (`wasm32-wasip3` + native).
+//! SOTA zero-dependency observability & alerting (`wasm32-wasip3` + native):
+//! - W3C Trace Context (`traceparent`) propagation & child span generation.
+//! - `X-Request-Id` correlation echoed on every response.
+//! - Prometheus / OpenMetrics exposition with route-normalized `MatchedPath` labels and
+//!   real latency histogram buckets (`le="5|25|100|500|2000|+Inf"`) for p50/p95/p99.
+//! - HMAC-SHA256 signed outbound security alert webhooks (SSRF-safe, fail-open).
 //!
 //! Never logs Authorization headers, client certificates, or secret payloads.
 
 use crate::state::AppState;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use sm_core::{AuditEvent, SmError};
+use sm_crypto::compute_keyed_mac;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use url::Url;
 
 static GLOBAL_METRICS: OnceLock<MetricsRegistry> = OnceLock::new();
+
+const LATENCY_BUCKETS_MS: [u64; 5] = [5, 25, 100, 500, 2000];
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn metrics() -> &'static MetricsRegistry {
     GLOBAL_METRICS.get_or_init(MetricsRegistry::new)
@@ -22,7 +32,10 @@ pub fn metrics() -> &'static MetricsRegistry {
 
 /// Process-local Prometheus metrics registry (safe on both native Tokio and `wasm32-wasip3`).
 pub struct MetricsRegistry {
-    http_requests: RwLock<BTreeMap<(String, u16), u64>>,
+    /// Key: `(method, matched_route, status_code)` — bounded cardinality via Axum `MatchedPath`.
+    http_requests: RwLock<BTreeMap<(String, String, u16), u64>>,
+    /// Cumulative histogram buckets matching `LATENCY_BUCKETS_MS` + `+Inf`.
+    http_duration_buckets: [AtomicU64; 6],
     http_duration_ms_sum: AtomicU64,
     http_duration_ms_count: AtomicU64,
     auth_success_total: AtomicU64,
@@ -34,12 +47,15 @@ pub struct MetricsRegistry {
     credential_uses_total: AtomicU64,
     leases_issued_total: AtomicU64,
     leases_revoked_total: AtomicU64,
+    webhooks_delivered_total: AtomicU64,
+    webhooks_failed_total: AtomicU64,
 }
 
 impl MetricsRegistry {
     fn new() -> Self {
         Self {
             http_requests: RwLock::new(BTreeMap::new()),
+            http_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             http_duration_ms_sum: AtomicU64::new(0),
             http_duration_ms_count: AtomicU64::new(0),
             auth_success_total: AtomicU64::new(0),
@@ -51,13 +67,22 @@ impl MetricsRegistry {
             credential_uses_total: AtomicU64::new(0),
             leases_issued_total: AtomicU64::new(0),
             leases_revoked_total: AtomicU64::new(0),
+            webhooks_delivered_total: AtomicU64::new(0),
+            webhooks_failed_total: AtomicU64::new(0),
         }
     }
 
-    pub fn record_http_request(&self, method: &str, status: u16, duration_ms: u64) {
+    pub fn record_http_request(&self, method: &str, route: &str, status: u16, duration_ms: u64) {
         if let Ok(mut map) = self.http_requests.write() {
-            *map.entry((method.to_string(), status)).or_insert(0) += 1;
+            *map.entry((method.to_string(), route.to_string(), status))
+                .or_insert(0) += 1;
         }
+        for (idx, &bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
+            if duration_ms <= bound {
+                self.http_duration_buckets[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.http_duration_buckets[LATENCY_BUCKETS_MS.len()].fetch_add(1, Ordering::Relaxed);
         self.http_duration_ms_sum
             .fetch_add(duration_ms, Ordering::Relaxed);
         self.http_duration_ms_count.fetch_add(1, Ordering::Relaxed);
@@ -106,9 +131,18 @@ impl MetricsRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_webhook_delivery(&self, ok: bool) {
+        if ok {
+            self.webhooks_delivered_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.webhooks_failed_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Render Prometheus text exposition format (`text/plain; version=0.0.4`).
     pub fn render_prometheus(&self, kms_provider: &str, quorum_sealed: bool) -> String {
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
 
         let _ = writeln!(
             out,
@@ -135,35 +169,42 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
-            "# HELP sm_http_requests_total Total HTTP requests handled by method and status code."
+            "# HELP sm_http_requests_total Total HTTP requests handled by method, route template, and status code."
         );
         let _ = writeln!(out, "# TYPE sm_http_requests_total counter");
         if let Ok(map) = self.http_requests.read() {
-            for ((method, status), count) in map.iter() {
+            for ((method, route, status), count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "sm_http_requests_total{{method=\"{}\",status=\"{status}\"}} {count}",
-                    escape_label(method)
+                    "sm_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{status}\"}} {count}",
+                    escape_label(method),
+                    escape_label(route),
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP sm_http_request_duration_ms_sum Cumulative HTTP request handling duration in milliseconds."
+            "# HELP sm_http_request_duration_ms HTTP request latency histogram in milliseconds."
         );
-        let _ = writeln!(out, "# TYPE sm_http_request_duration_ms_sum counter");
+        let _ = writeln!(out, "# TYPE sm_http_request_duration_ms histogram");
+        for (idx, &bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "sm_http_request_duration_ms_bucket{{le=\"{bound}\"}} {}",
+                self.http_duration_buckets[idx].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "sm_http_request_duration_ms_bucket{{le=\"+Inf\"}} {}",
+            self.http_duration_buckets[LATENCY_BUCKETS_MS.len()].load(Ordering::Relaxed)
+        );
         let _ = writeln!(
             out,
             "sm_http_request_duration_ms_sum {}",
             self.http_duration_ms_sum.load(Ordering::Relaxed)
         );
-
-        let _ = writeln!(
-            out,
-            "# HELP sm_http_request_duration_ms_count Total timed HTTP requests."
-        );
-        let _ = writeln!(out, "# TYPE sm_http_request_duration_ms_count counter");
         let _ = writeln!(
             out,
             "sm_http_request_duration_ms_count {}",
@@ -278,6 +319,28 @@ impl MetricsRegistry {
             self.leases_revoked_total.load(Ordering::Relaxed)
         );
 
+        let _ = writeln!(
+            out,
+            "# HELP sm_webhooks_delivered_total Total HMAC-signed security webhook alerts delivered."
+        );
+        let _ = writeln!(out, "# TYPE sm_webhooks_delivered_total counter");
+        let _ = writeln!(
+            out,
+            "sm_webhooks_delivered_total {}",
+            self.webhooks_delivered_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_webhooks_failed_total Total security webhook deliveries that failed."
+        );
+        let _ = writeln!(out, "# TYPE sm_webhooks_failed_total counter");
+        let _ = writeln!(
+            out,
+            "sm_webhooks_failed_total {}",
+            self.webhooks_failed_total.load(Ordering::Relaxed)
+        );
+
         out
     }
 }
@@ -303,12 +366,63 @@ pub fn extract_client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Propagates/generates `X-Request-Id`, records Prometheus HTTP metrics, and logs structured
-/// request metadata without ever logging Authorization headers, certificates, or bodies.
+/// Parse incoming W3C `traceparent` (`00-<32hex>-<16hex>-<2hex>`) or generate a fresh trace ID.
+/// Returns `(trace_id, child_traceparent_header)`.
+pub fn resolve_w3c_trace_context(headers: &axum::http::HeaderMap) -> (String, String) {
+    let incoming_trace_id = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_traceparent_trace_id);
+
+    let trace_id = incoming_trace_id.unwrap_or_else(|| {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            bytes = *uuid::Uuid::now_v7().as_bytes();
+        }
+        hex::encode(bytes)
+    });
+
+    let mut span_bytes = [0u8; 8];
+    if getrandom::fill(&mut span_bytes).is_err() {
+        span_bytes.copy_from_slice(&uuid::Uuid::now_v7().as_bytes()[..8]);
+    }
+    let span_id = hex::encode(span_bytes);
+    let traceparent = format!("00-{trace_id}-{span_id}-01");
+    (trace_id, traceparent)
+}
+
+fn parse_traceparent_trace_id(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.trim().split('-').collect();
+    if parts.len() != 4 || parts[0].len() != 2 || parts[1].len() != 32 || parts[2].len() != 16 {
+        return None;
+    }
+    let tid = parts[1].to_ascii_lowercase();
+    if tid.bytes().all(|b| b.is_ascii_hexdigit()) && tid.bytes().any(|b| b != b'0') {
+        Some(tid)
+    } else {
+        None
+    }
+}
+
+/// Extract W3C `trace_id` previously injected by `observability_middleware`.
+pub fn extract_trace_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_traceparent_trace_id)
+}
+
+/// Propagates/generates W3C `traceparent` + `X-Request-Id`, records Prometheus HTTP metrics
+/// with route-normalized labels and latency histograms, and logs structured request metadata
+/// without ever logging Authorization headers, certificates, or bodies.
 pub async fn observability_middleware(mut req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
+    let route_label = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|mp| mp.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
     let client_ip = extract_client_ip(req.headers());
 
     let request_id = req
@@ -320,9 +434,15 @@ pub async fn observability_middleware(mut req: Request, next: Next) -> Response 
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
 
+    let (trace_id, traceparent) = resolve_w3c_trace_context(req.headers());
+
     if let Ok(hv) = HeaderValue::from_str(&request_id) {
         req.headers_mut()
             .insert(HeaderName::from_static("x-request-id"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+        req.headers_mut()
+            .insert(HeaderName::from_static("traceparent"), hv);
     }
 
     let mut response = next.run(req).await;
@@ -334,13 +454,19 @@ pub async fn observability_middleware(mut req: Request, next: Next) -> Response 
             .headers_mut()
             .insert(HeaderName::from_static("x-request-id"), hv);
     }
+    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("traceparent"), hv);
+    }
 
-    metrics().record_http_request(&method, status, latency_ms);
+    metrics().record_http_request(&method, &route_label, status, latency_ms);
 
     tracing::info!(
         request_id = %request_id,
+        trace_id = %trace_id,
         method = %method,
-        path = %path,
+        route = %route_label,
         status = status,
         latency_ms = latency_ms,
         client_ip = client_ip.as_deref().unwrap_or("-"),
@@ -387,4 +513,137 @@ pub async fn prometheus_metrics_handler(
         body,
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Real-time HMAC-SHA256 Signed Security Alert Webhooks
+// ---------------------------------------------------------------------------
+
+/// Validate a security webhook destination URL (HTTPS, loopback in dev, or `.internal:9080` mesh).
+pub fn validate_webhook_url(raw: &str) -> Result<String, SmError> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed)
+        .map_err(|_| SmError::InvalidInput("invalid webhook endpoint_url".into()))?;
+    let loopback = url.host_str() == Some("localhost")
+        || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+    let mesh = url.host_str().is_some_and(|h| h.ends_with(".internal")) && url.port() == Some(9080);
+    if !(url.scheme() == "https" || (url.scheme() == "http" && (loopback || mesh)))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || trimmed.len() > 1024
+    {
+        return Err(SmError::InvalidInput(
+            "webhook endpoint_url must use HTTPS (or loopback/mesh in dev) without credentials"
+                .into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Check if an audit event matches any subscription pattern (`*`, `deny`, exact action, or `prefix.*`).
+pub fn webhook_pattern_matches(patterns: &[String], event: &AuditEvent) -> bool {
+    for raw in patterns {
+        let p = raw.trim();
+        if p == "*" {
+            return true;
+        }
+        if p.eq_ignore_ascii_case("deny") && event.decision == sm_core::AuditDecision::Deny {
+            return true;
+        }
+        if let Some(prefix) = p.strip_suffix(".*") {
+            if event.action.starts_with(prefix) {
+                return true;
+            }
+        } else if p == event.action {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deliver an HMAC-SHA256 signed security webhook alert (`X-SM-Signature-256: sha256=<hex>`).
+/// Fail-open on transport errors so downstream SIEM/Slack outages never block secret operations.
+pub async fn deliver_signed_webhook(endpoint_url: &str, signing_secret: &str, event: &AuditEvent) {
+    let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+        "schema": "sm-security-webhook/v1",
+        "event": event,
+    })) else {
+        return;
+    };
+    let sig_hex = compute_keyed_mac(signing_secret.as_bytes(), "sm-webhook-v1", &payload);
+    let sig_header = format!("sha256={sig_hex}");
+    let event_id = event.event_id.to_string();
+    let trace_id = event.trace_id.as_deref().unwrap_or("");
+
+    let ok = send_webhook_http(endpoint_url, &sig_header, &event_id, trace_id, payload)
+        .await
+        .is_ok();
+    metrics().record_webhook_delivery(ok);
+    if !ok {
+        tracing::warn!(
+            endpoint = %endpoint_url,
+            event_id = %event_id,
+            "security webhook delivery failed (fail-open)"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn send_webhook_http(
+    url: &str,
+    signature: &str,
+    event_id: &str,
+    trace_id: &str,
+    body: Vec<u8>,
+) -> Result<(), SmError> {
+    let client = reqwest::Client::builder()
+        .timeout(WEBHOOK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| SmError::Unavailable("webhook client build error".into()))?;
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-SM-Signature-256", signature)
+        .header("X-SM-Event-Id", event_id)
+        .body(body);
+    if !trace_id.is_empty() {
+        req = req.header("X-SM-Trace-Id", trace_id);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| SmError::Unavailable("webhook unreachable".into()))?;
+    if !resp.status().is_success() {
+        return Err(SmError::Unavailable("webhook non-2xx".into()));
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn send_webhook_http(
+    url: &str,
+    signature: &str,
+    event_id: &str,
+    trace_id: &str,
+    body: Vec<u8>,
+) -> Result<(), SmError> {
+    let mut builder = sm_wasi_http::Request::post(url)
+        .header("Content-Type", "application/json")
+        .header("X-SM-Signature-256", signature)
+        .header("X-SM-Event-Id", event_id);
+    if !trace_id.is_empty() {
+        builder = builder.header("X-SM-Trace-Id", trace_id);
+    }
+    let req = builder
+        .body(sm_wasi_http::Body::from(body))
+        .map_err(|_| SmError::Unavailable("invalid webhook request".into()))?;
+    let resp = sm_wasi_http::send_with_timeout(req, WEBHOOK_TIMEOUT)
+        .await
+        .map_err(|_| SmError::Unavailable("webhook unreachable".into()))?;
+    if !resp.status().is_success() {
+        return Err(SmError::Unavailable("webhook non-2xx".into()));
+    }
+    Ok(())
 }

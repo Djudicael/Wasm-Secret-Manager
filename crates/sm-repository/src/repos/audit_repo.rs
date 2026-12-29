@@ -5,7 +5,7 @@ use crate::mapper;
 use sm_core::*;
 use wasi_pg_client::Row;
 
-const AUDIT_COLS: &str = "event_id, schema_version, occurred_at, organization_id, subject_id, actor_id, run_id, request_id, action, resource_id, version_id, policy_revision, decision, phase, outcome, reason_code, prev_hash, event_hash";
+const AUDIT_COLS: &str = "event_id, schema_version, occurred_at, organization_id, subject_id, actor_id, run_id, request_id, action, resource_id, version_id, policy_revision, decision, phase, outcome, reason_code, prev_hash, event_hash, client_ip, mtls_thumbprint, trace_id";
 
 pub struct AuditRepo;
 
@@ -39,6 +39,9 @@ impl AuditRepo {
             phase,
             outcome: mapper::string(row, 14)?,
             reason_code: mapper::string(row, 15)?,
+            client_ip: mapper::opt_string(row, 18)?,
+            mtls_thumbprint: mapper::opt_string(row, 19)?,
+            trace_id: mapper::opt_string(row, 20)?,
             prev_hash: mapper::string(row, 16)?,
             event_hash: mapper::string(row, 17)?,
         })
@@ -78,8 +81,8 @@ impl AuditRepo {
 
         conn.execute_params(
             "INSERT INTO audit_events \
-             (event_id, schema_version, occurred_at, organization_id, subject_id, actor_id, run_id, request_id, action, resource_id, version_id, policy_revision, decision, phase, outcome, reason_code, prev_hash, event_hash) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+             (event_id, schema_version, occurred_at, organization_id, subject_id, actor_id, run_id, request_id, action, resource_id, version_id, policy_revision, decision, phase, outcome, reason_code, prev_hash, event_hash, client_ip, mtls_thumbprint, trace_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
             &[
                 &eid,
                 &event.schema_version,
@@ -99,6 +102,9 @@ impl AuditRepo {
                 &event.reason_code,
                 &event.prev_hash,
                 &event.event_hash,
+                &event.client_ip,
+                &event.mtls_thumbprint,
+                &event.trace_id,
             ],
         )
         .await
@@ -270,6 +276,137 @@ impl AuditRepo {
             pending_approvals: mapper::i64_(&inv_row, 3)?,
             by_action,
             top_actors,
+        })
+    }
+
+    // --- Real-time Security Alert Webhook Subscriptions ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_webhook(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        name: &str,
+        endpoint_url: &str,
+        event_patterns: &[String],
+        signing_secret: &str,
+        created_by: PrincipalId,
+    ) -> Result<WebhookSubscription, SmError> {
+        let oid = org_id.as_uuid();
+        let wid = WebhookId::new();
+        let wid_uuid = wid.as_uuid();
+        let cby = created_by.as_uuid();
+        let patterns_json = serde_json::json!(event_patterns);
+        let row = conn
+            .query_one_params(
+                "INSERT INTO webhook_subscriptions \
+                 (organization_id, webhook_id, name, endpoint_url, event_patterns, signing_secret, created_by) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 RETURNING organization_id, webhook_id, name, endpoint_url, event_patterns, enabled, created_by, created_at",
+                &[
+                    &oid,
+                    &wid_uuid,
+                    &name,
+                    &endpoint_url,
+                    &patterns_json,
+                    &signing_secret,
+                    &cby,
+                ],
+            )
+            .await
+            .map_err(mapper::pg_err)?
+            .ok_or_else(|| SmError::Internal("webhook insert failed".into()))?;
+        Self::map_webhook_row(&row)
+    }
+
+    pub async fn list_webhooks(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<WebhookSubscription>, SmError> {
+        let oid = org_id.as_uuid();
+        let res = conn
+            .query_params(
+                "SELECT organization_id, webhook_id, name, endpoint_url, event_patterns, enabled, created_by, created_at \
+                 FROM webhook_subscriptions WHERE organization_id = $1 ORDER BY created_at DESC",
+                &[&oid],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+        res.into_rows().iter().map(Self::map_webhook_row).collect()
+    }
+
+    pub async fn find_webhook_with_secret(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        webhook_id: WebhookId,
+    ) -> Result<Option<(WebhookSubscription, String)>, SmError> {
+        let oid = org_id.as_uuid();
+        let wid = webhook_id.as_uuid();
+        let row = conn
+            .query_one_params(
+                "SELECT organization_id, webhook_id, name, endpoint_url, event_patterns, enabled, created_by, created_at, signing_secret \
+                 FROM webhook_subscriptions WHERE organization_id = $1 AND webhook_id = $2",
+                &[&oid, &wid],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+        match row {
+            Some(r) => Ok(Some((Self::map_webhook_row(&r)?, mapper::string(&r, 8)?))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_enabled_webhooks_with_secret(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+    ) -> Result<Vec<(WebhookSubscription, String)>, SmError> {
+        let oid = org_id.as_uuid();
+        let res = conn
+            .query_params(
+                "SELECT organization_id, webhook_id, name, endpoint_url, event_patterns, enabled, created_by, created_at, signing_secret \
+                 FROM webhook_subscriptions WHERE organization_id = $1 AND enabled = TRUE",
+                &[&oid],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+        let mut out = Vec::new();
+        for r in res.into_rows() {
+            out.push((Self::map_webhook_row(&r)?, mapper::string(&r, 8)?));
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_webhook(
+        &self,
+        conn: &mut Connection,
+        org_id: OrganizationId,
+        webhook_id: WebhookId,
+    ) -> Result<bool, SmError> {
+        let oid = org_id.as_uuid();
+        let wid = webhook_id.as_uuid();
+        let affected = conn
+            .execute_params(
+                "DELETE FROM webhook_subscriptions WHERE organization_id = $1 AND webhook_id = $2",
+                &[&oid, &wid],
+            )
+            .await
+            .map_err(mapper::pg_err)?;
+        Ok(affected > 0)
+    }
+
+    fn map_webhook_row(row: &Row) -> Result<WebhookSubscription, SmError> {
+        Ok(WebhookSubscription {
+            organization_id: OrganizationId::from_uuid(mapper::uuid(row, 0)?),
+            webhook_id: WebhookId::from_uuid(mapper::uuid(row, 1)?),
+            name: mapper::string(row, 2)?,
+            endpoint_url: mapper::string(row, 3)?,
+            event_patterns: serde_json::from_value(mapper::json(row, 4)?).unwrap_or_default(),
+            enabled: mapper::bool_(row, 5)?,
+            created_by: PrincipalId::from_uuid(mapper::uuid(row, 6)?),
+            created_at: mapper::ts(row, 7)?,
         })
     }
 }

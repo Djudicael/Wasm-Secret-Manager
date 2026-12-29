@@ -1,7 +1,9 @@
 //! OIDC Bearer extractor, authorization enforcement contract, and durable audit admission.
 
 use crate::error::ApiError;
-use crate::observability::{extract_client_ip, metrics};
+use crate::observability::{
+    deliver_signed_webhook, extract_client_ip, extract_trace_id, metrics, webhook_pattern_matches,
+};
 use crate::state::AppState;
 use axum::extract::FromRequestParts;
 use axum::http::header;
@@ -21,6 +23,7 @@ pub struct AuthenticatedCaller {
     pub request_id: String,
     pub idempotency_key: Option<String>,
     pub client_ip: Option<String>,
+    pub trace_id: Option<String>,
     pub mtls_bound: bool,
 }
 
@@ -39,6 +42,7 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let client_ip = extract_client_ip(&parts.headers);
+        let trace_id = extract_trace_id(&parts.headers);
 
         let auth_header = parts
             .headers
@@ -133,6 +137,7 @@ impl FromRequestParts<AppState> for AuthenticatedCaller {
             request_id,
             idempotency_key,
             client_ip,
+            trace_id,
             mtls_bound,
         })
     }
@@ -295,8 +300,8 @@ pub async fn authorize_in_org(
             .actor_subject
             .as_deref()
             .unwrap_or(&caller.identity.subject);
-        let _ = with_tenant_tx!(conn, org_id, {
-            record_audit(
+        let deny_and_hooks = with_tenant_tx!(conn, org_id, {
+            let ev = record_audit_with_forensics(
                 conn,
                 Some(org_id),
                 &subject_str,
@@ -311,14 +316,30 @@ pub async fn authorize_in_org(
                 AuditPhase::Completed,
                 "denied",
                 decision.reason_code,
+                caller.client_ip.clone(),
+                caller.identity.cnf_x5t_s256.clone(),
+                caller.trace_id.clone(),
             )
-            .await
+            .await?;
+            let hooks = AuditRepo
+                .list_enabled_webhooks_with_secret(conn, org_id)
+                .await
+                .unwrap_or_default();
+            Ok((ev, hooks))
         });
+        // Deliver matching HMAC-signed alert webhooks OUTSIDE the DB transaction (fail-open).
+        if let Ok((ev, hooks)) = deny_and_hooks {
+            for (sub, secret) in hooks {
+                if webhook_pattern_matches(&sub.event_patterns, &ev) {
+                    deliver_signed_webhook(&sub.endpoint_url, &secret, &ev).await;
+                }
+            }
+        }
         return Err(SmError::Forbidden(decision.reason_code.into()));
     }
 
     if action.requires_durable_audit() {
-        record_audit(
+        record_audit_with_forensics(
             conn,
             Some(org_id),
             &principal.principal_id.to_string(),
@@ -337,6 +358,9 @@ pub async fn authorize_in_org(
             AuditPhase::Admitted,
             "admitted",
             decision.reason_code,
+            caller.client_ip.clone(),
+            caller.identity.cnf_x5t_s256.clone(),
+            caller.trace_id.clone(),
         )
         .await?;
     }
@@ -370,20 +394,66 @@ pub async fn record_audit(
     outcome: &str,
     reason_code: &str,
 ) -> Result<(), SmError> {
+    let _ = record_audit_with_forensics(
+        conn,
+        organization_id,
+        subject_id,
+        actor_id,
+        run_id,
+        request_id,
+        action,
+        resource_id,
+        version_id,
+        policy_revision,
+        decision,
+        phase,
+        outcome,
+        reason_code,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_audit_with_forensics(
+    conn: &mut Connection,
+    organization_id: Option<OrganizationId>,
+    subject_id: &str,
+    actor_id: &str,
+    run_id: Option<RunId>,
+    request_id: &str,
+    action: &str,
+    resource_id: Option<String>,
+    version_id: Option<VersionId>,
+    policy_revision: i64,
+    decision: AuditDecision,
+    phase: AuditPhase,
+    outcome: &str,
+    reason_code: &str,
+    client_ip: Option<String>,
+    mtls_thumbprint: Option<String>,
+    trace_id: Option<String>,
+) -> Result<AuditEvent, SmError> {
     let prev_hash = AuditRepo.latest_hash(conn, organization_id).await?;
     let event_id = AuditEventId::new();
     let occurred_at = Timestamp::now();
     let canonical = format!(
-        "{event_id}|{occurred_at}|{:?}|{subject_id}|{actor_id}|{request_id}|{action}|{}|{}|{outcome}",
+        "{event_id}|{occurred_at}|{:?}|{subject_id}|{actor_id}|{request_id}|{action}|{}|{}|{outcome}|{}|{}|{}",
         organization_id,
         decision.as_str(),
-        phase.as_str()
+        phase.as_str(),
+        client_ip.as_deref().unwrap_or(""),
+        mtls_thumbprint.as_deref().unwrap_or(""),
+        trace_id.as_deref().unwrap_or(""),
     );
     let event_hash = compute_audit_hash(&prev_hash, &canonical);
 
     let event = AuditEvent {
         event_id,
-        schema_version: 1,
+        schema_version: 2,
         occurred_at,
         organization_id,
         subject_id: subject_id.to_string(),
@@ -398,11 +468,14 @@ pub async fn record_audit(
         phase,
         outcome: outcome.to_string(),
         reason_code: reason_code.to_string(),
+        client_ip,
+        mtls_thumbprint,
+        trace_id,
         prev_hash,
         event_hash,
     };
 
     AuditRepo.record_event(conn, &event).await?;
     metrics().record_audit_event_written();
-    Ok(())
+    Ok(event)
 }

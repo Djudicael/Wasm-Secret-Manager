@@ -2,12 +2,16 @@
 
 use crate::auth::{AuthenticatedCaller, authorize_in_org, record_audit};
 use crate::error::ApiError;
+use crate::observability::{deliver_signed_webhook, validate_webhook_url};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, post};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
+use sm_core::validation::validate_slug;
 use sm_core::*;
 use sm_repository::{AuditRepo, SystemRepo, with_tenant_tx};
 use uuid::Uuid;
@@ -25,6 +29,18 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1/organizations/{org}/metrics",
             get(get_organization_metrics),
+        )
+        .route(
+            "/v1/organizations/{org}/webhooks",
+            get(list_webhooks).post(create_webhook),
+        )
+        .route(
+            "/v1/organizations/{org}/webhooks/{webhook}",
+            delete(delete_webhook),
+        )
+        .route(
+            "/v1/organizations/{org}/webhooks/{webhook}/test",
+            post(test_webhook),
         )
         .route("/v1/system/seal", get(get_seal_status))
         .route("/v1/system/quorum", get(get_quorum_status))
@@ -54,6 +70,14 @@ struct AuditQuery {
 #[derive(Deserialize)]
 struct MetricsQuery {
     window_hours: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct CreateWebhookRequest {
+    name: String,
+    endpoint_url: String,
+    #[serde(default)]
+    event_patterns: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -476,4 +500,186 @@ async fn seal_quorum_kms(
     })?;
 
     Ok(Json(q.seal()))
+}
+
+async fn list_webhooks(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+    let items = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::AuditRead,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo.list_webhooks(&mut conn, org_id).await
+    })?;
+    Ok(Json(json!({ "items": items, "total": items.len() })))
+}
+
+async fn create_webhook(
+    State(state): State<AppState>,
+    Path(org): Path<Uuid>,
+    caller: AuthenticatedCaller,
+    Json(req): Json<CreateWebhookRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    validate_slug(&req.name, "name")?;
+    let endpoint_url = validate_webhook_url(&req.endpoint_url)?;
+    let patterns = if req.event_patterns.is_empty() {
+        vec![
+            "deny".to_string(),
+            "secret.payload.access".to_string(),
+            "key.seal.*".to_string(),
+        ]
+    } else {
+        req.event_patterns
+    };
+
+    let mut raw_secret = [0u8; 32];
+    getrandom::fill(&mut raw_secret)
+        .map_err(|e| SmError::CryptoIntegrity(format!("CSPRNG error: {e}")))?;
+    let signing_secret = format!("whsec_{}", hex::encode(raw_secret));
+
+    let org_id = OrganizationId::from_uuid(org);
+    let mut conn = state.connect().await?;
+    let sub = with_tenant_tx!(conn, org_id, {
+        let ctx = authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::PolicyManage,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo
+            .create_webhook(
+                &mut conn,
+                org_id,
+                &req.name,
+                &endpoint_url,
+                &patterns,
+                &signing_secret,
+                ctx.principal.principal_id,
+            )
+            .await
+    })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "webhook": sub,
+            "signing_secret": signing_secret,
+        })),
+    ))
+}
+
+async fn delete_webhook(
+    State(state): State<AppState>,
+    Path((org, webhook)): Path<(Uuid, Uuid)>,
+    caller: AuthenticatedCaller,
+) -> Result<StatusCode, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let webhook_id = WebhookId::from_uuid(webhook);
+    let mut conn = state.connect().await?;
+    let deleted = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::PolicyManage,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo
+            .delete_webhook(&mut conn, org_id, webhook_id)
+            .await
+    })?;
+    if !deleted {
+        return Err(SmError::NotFound("webhook subscription not found".into()).into());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_webhook(
+    State(state): State<AppState>,
+    Path((org, webhook)): Path<(Uuid, Uuid)>,
+    caller: AuthenticatedCaller,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = OrganizationId::from_uuid(org);
+    let webhook_id = WebhookId::from_uuid(webhook);
+    let mut conn = state.connect().await?;
+    let (sub, secret) = with_tenant_tx!(conn, org_id, {
+        authorize_in_org(
+            &mut conn,
+            &caller,
+            org_id,
+            Permission::PolicyManage,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        AuditRepo
+            .find_webhook_with_secret(&mut conn, org_id, webhook_id)
+            .await?
+            .ok_or_else(|| SmError::NotFound("webhook subscription not found".into()))
+    })?;
+
+    let synthetic = AuditEvent {
+        event_id: AuditEventId::new(),
+        schema_version: 2,
+        occurred_at: Timestamp::now(),
+        organization_id: Some(org_id),
+        subject_id: caller.identity.subject.clone(),
+        actor_id: caller
+            .identity
+            .actor_subject
+            .clone()
+            .unwrap_or_else(|| caller.identity.subject.clone()),
+        run_id: caller.identity.run_id,
+        request_id: caller.request_id.clone(),
+        action: "webhook.test".into(),
+        resource_id: Some(webhook_id.to_string()),
+        version_id: None,
+        policy_revision: 0,
+        decision: AuditDecision::Allow,
+        phase: AuditPhase::Completed,
+        outcome: "test_alert".into(),
+        reason_code: "operator_webhook_test".into(),
+        client_ip: caller.client_ip.clone(),
+        mtls_thumbprint: caller.identity.cnf_x5t_s256.clone(),
+        trace_id: caller.trace_id.clone(),
+        prev_hash: "test".into(),
+        event_hash: "test".into(),
+    };
+    deliver_signed_webhook(&sub.endpoint_url, &secret, &synthetic).await;
+    Ok(Json(json!({
+        "dispatched": true,
+        "webhook_id": webhook_id,
+        "event_id": synthetic.event_id,
+    })))
 }

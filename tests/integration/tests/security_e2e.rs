@@ -1005,6 +1005,76 @@ async fn end_to_end_rls_crypto_broker_seal_and_audit() {
         assert!(!org_metrics["by_action"].as_array().unwrap().is_empty());
         assert!(!org_metrics["top_actors"].as_array().unwrap().is_empty());
 
+        // 11h. Real-time HMAC-SHA256 signed security webhook CRUD + live delivery verification
+        let received_sig: Arc<tokio::sync::Mutex<Option<String>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let received_sig_srv = received_sig.clone();
+        let hook_router = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, _body: axum::body::Bytes| {
+                    let slot = received_sig_srv.clone();
+                    async move {
+                        let sig = headers
+                            .get("x-sm-signature-256")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        *slot.lock().await = sig;
+                        StatusCode::OK
+                    }
+                },
+            ),
+        );
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_port = hook_listener.local_addr().unwrap().port();
+        let hook_task = tokio::spawn(async move {
+            let _ = axum::serve(hook_listener, hook_router).await;
+        });
+
+        let (st, _, created_wh) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/webhooks"),
+            Some(&alice_token),
+            Some(json!({
+                "name": "siem-realtime",
+                "endpoint_url": format!("http://127.0.0.1:{hook_port}/hook"),
+                "event_patterns": ["deny", "secret.payload.access"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let wh_id = created_wh["webhook"]["webhook_id"].as_str().unwrap();
+        assert!(
+            created_wh["signing_secret"]
+                .as_str()
+                .unwrap()
+                .starts_with("whsec_")
+        );
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/organizations/{org_a_id}/webhooks/{wh_id}/test"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sig_hdr = received_sig.lock().await.clone().unwrap_or_default();
+        assert!(sig_hdr.starts_with("sha256="));
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/v1/organizations/{org_a_id}/webhooks/{wh_id}"),
+            Some(&alice_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        hook_task.abort();
+
         let (st, _, siem) = send_json(
             &app,
             Method::GET,
@@ -1340,13 +1410,18 @@ async fn prometheus_metrics_and_request_id_observability() {
         quorum_kms: None,
     });
 
-    // 1. Custom X-Request-Id is echoed on /health
+    // 1. Custom X-Request-Id and W3C traceparent are propagated & echoed on /health
+    let incoming_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/health")
                 .header("x-request-id", "trace-obs-42")
+                .header(
+                    "traceparent",
+                    format!("00-{incoming_trace_id}-00f067aa0ba902b7-01"),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1359,6 +1434,12 @@ async fn prometheus_metrics_and_request_id_observability() {
             .and_then(|v| v.to_str().ok()),
         Some("trace-obs-42")
     );
+    let tp = resp
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(tp.starts_with(&format!("00-{incoming_trace_id}-")));
 
     // 2. /metrics rejects missing or wrong scrape token when SM_METRICS_TOKEN is set
     let resp = app
@@ -1373,7 +1454,7 @@ async fn prometheus_metrics_and_request_id_observability() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. /metrics returns valid Prometheus exposition format with correct token
+    // 3. /metrics returns valid Prometheus exposition format with route labels & latency histogram buckets
     let resp = app
         .oneshot(
             Request::builder()
@@ -1391,5 +1472,8 @@ async fn prometheus_metrics_and_request_id_observability() {
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(text.contains("sm_service_info"));
     assert!(text.contains("sm_http_requests_total"));
+    assert!(text.contains("route=\"/health\""));
+    assert!(text.contains("sm_http_request_duration_ms_bucket{le=\"+Inf\"}"));
     assert!(text.contains("sm_audit_events_written_total"));
+    assert!(text.contains("sm_webhooks_delivered_total"));
 }

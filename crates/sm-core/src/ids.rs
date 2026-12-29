@@ -58,6 +58,7 @@ define_id!(EngineId);
 define_id!(RoleId);
 define_id!(LeaseId);
 define_id!(RunId);
+define_id!(WebhookId);
 define_id!(RotationJobId);
 define_id!(AuditEventId);
 define_id!(ApprovalId);
