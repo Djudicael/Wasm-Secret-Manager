@@ -34,17 +34,22 @@ Authorization is evaluated deterministically on every request (`sm-core::policy:
 
 ---
 
-## 2. Durable Hash-Chained Audit Trail (`/audit`)
+## 2. Durable Hash-Chained Audit Trail, Forensics & Telemetry (`/audit`, `/`)
 
-Every authorization denial and every sensitive operation (`secret.payload.access`, `credential.use`, `secret.version.add`, `secret.version.destroy`, `secret.alias.update`, `secret.rotate`, `lease.issue`, `lease.revoke`, `policy.manage`, `policy.delegate`, `key.rotate`, `key.seal`, `audit.export`) requires a **durable audit admission** record in PostgreSQL **before** plaintext is decrypted or an external effect is executed.
+**100% of state-changing mutations, secret reveals, broker calls, and authorization denials (`403`)** are durably persisted to PostgreSQL `audit_events` before any sensitive side effect executes (and denials are committed in their own tenant-scoped transaction so they are never lost to rollback).
 
 - **Fail closed**: if the audit write fails, the sensitive operation is aborted.
+- **Forensic context**: every event captures `subject_id`, `actor_id` (`act.sub`), Harness `run_id`, `request_id`, `client_ip`, RFC 8705 `mtls_thumbprint` (`cnf.x5t#S256`), and W3C `trace_id` (`traceparent`), all sealed inside the SHA-256 hash chain.
 - **No secret leakage**: plaintext payloads, bearer tokens, private keys, and raw upstream error dumps are never written to `audit_events`.
 - **Tamper-evident hash chain**: each event stores `prev_hash` (starting from `"genesis"`) and `event_hash = SHA-256("sm-audit-v1:" || prev_hash || ":" || canonical_fields)`.
 
-### Verifying Chain Integrity
+### Filtering, Verifying Chain Integrity & Checkpoints
 
-Open **Governance → Audit Trail** (`/audit`). The console automatically calls `GET /v1/organizations/{org}/audit-events/verify` and displays a live **`Chain verified · N events`** status badge (or pinpoints the exact `event_id` if a break is detected).
+Open **Governance → Audit Trail** (`/audit`):
+- Filter directly in PostgreSQL by **`Action`**, **`Decision`** (`allow` / `deny`), **`Actor`**, or **W3C `Trace ID`**.
+- The console automatically calls `GET /v1/organizations/{org}/audit-events/verify`, which **cryptographically recomputes** every event's SHA-256 hash to detect any silent database tampering, and displays **`SHA-256 verified · N events`**.
+- Switch to the **Integrity Chain & Checkpoints** tab to inspect all signed HMAC-SHA256 checkpoints, create a new checkpoint (**Sign Checkpoint**), or download a full SIEM bundle (**Export SIEM**).
+- Under **Security Overview → Telemetry & Actors** and **Alert Webhooks**, inspect durable `"who did what"` actor rankings (`1h` / `24h` / `7d` / `30d`) and configure real-time **HMAC-SHA256 signed alert webhooks** (`X-SM-Signature-256`).
 
 ![Durable Audit Trail console showing hash-chained allow/deny events and Chain verified status](assets/governance/audit-trail.png)
 
@@ -65,6 +70,10 @@ The cluster maintains a persistent `system_seal_state` with a monotonic **`secur
 1. Open **Governance → Seal & KMS Status** (`/system`).
 2. Enter an **Audit Reason** (for example an incident ticket ID).
 3. Click **Emergency Lock** (`POST /v1/organizations/{org}/system/lock`) to increment `security_epoch`, block all data-plane operations immediately, and record a durable `key.seal.lock` audit event.
-4. Once remediated, click **Unseal / Resume** (`POST /v1/organizations/{org}/system/unseal`). The server verifies external KMS health before transitioning back to `ready` and recording `key.seal.unseal`.
+4. Once remediated, click **Unseal / Resume** (`POST /v1/organizations/{org}/system/unseal`). The server verifies KMS health before transitioning back to `ready` and recording `key.seal.unseal`.
+
+### Autonomous Shamir Quorum Unseal (`t-of-n`)
+
+When deployed with `SM_KMS_PROVIDER=quorum-unseal` (zero external KMS dependency), the **Autonomous Shamir Quorum Unseal** card on `/system` lets operators initialize a `t-of-n` GF(256) share set, submit shares one by one (`POST .../system/quorum/unseal`) until the threshold is reached, or immediately zeroize the in-memory root KEK (**Seal & Zeroize**).
 
 ![Seal and KMS Controls console showing cluster security state and monotonic security epoch](assets/governance/seal-status.png)
