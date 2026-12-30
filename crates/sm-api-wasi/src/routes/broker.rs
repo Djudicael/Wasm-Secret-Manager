@@ -30,7 +30,9 @@ use url::Url;
 use uuid::Uuid;
 
 const MAX_CONNECTOR_RESPONSE_BYTES: usize = 65_536;
-const CONNECTOR_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_CONNECTOR_TIMEOUT_SECS: u64 = 5;
+const MAX_CONNECTOR_TIMEOUT_SECS: u64 = 90;
+const DEFAULT_CONNECTOR_TIMEOUT_SECS: u64 = 90;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -405,15 +407,25 @@ fn validate_connector_method(
     Ok(method)
 }
 
+fn resolve_connector_timeout(config_metadata: &serde_json::Value) -> Duration {
+    let secs = config_metadata
+        .get("timeout_seconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_CONNECTOR_TIMEOUT_SECS)
+        .clamp(MIN_CONNECTOR_TIMEOUT_SECS, MAX_CONNECTOR_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn execute_http_connector_call(
     method: &str,
     target_url: &str,
     auth_header: (&str, &str),
     body: Option<&serde_json::Value>,
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>), SmError> {
     let client = reqwest::Client::builder()
-        .timeout(CONNECTOR_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| SmError::Unavailable(format!("connector client error: {e}")))?;
@@ -454,6 +466,7 @@ async fn execute_http_connector_call(
     target_url: &str,
     auth_header: (&str, &str),
     body: Option<&serde_json::Value>,
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>), SmError> {
     let mut builder = sm_wasi_http::Request::builder()
         .method(method)
@@ -476,7 +489,7 @@ async fn execute_http_connector_call(
             .map_err(|e| SmError::InvalidInput(format!("connector request build failed: {e}")))?
     };
 
-    let resp = sm_wasi_http::send_with_timeout(req, CONNECTOR_TIMEOUT)
+    let resp = sm_wasi_http::send_with_timeout(req, timeout)
         .await
         .map_err(|e| {
             tracing::warn!(error = ?e, "WASI typed HTTP connector call failed");
@@ -484,10 +497,9 @@ async fn execute_http_connector_call(
         })?;
 
     let status = resp.status().as_u16();
-    let bytes =
-        sm_wasi_http::read_body_limited(resp, MAX_CONNECTOR_RESPONSE_BYTES, CONNECTOR_TIMEOUT)
-            .await
-            .map_err(|_| SmError::ProviderUncertain("upstream response read failed".into()))?;
+    let bytes = sm_wasi_http::read_body_limited(resp, MAX_CONNECTOR_RESPONSE_BYTES, timeout)
+        .await
+        .map_err(|_| SmError::ProviderUncertain("upstream response read failed".into()))?;
     Ok((status, bytes.to_vec()))
 }
 
@@ -625,9 +637,15 @@ async fn execute_credential_use(
         let secret_str = std::str::from_utf8(secret_bytes.expose())
             .map_err(|_| SmError::InvalidInput("bound secret is not valid UTF-8".into()))?;
         let (h_name, h_val) = resolve_connector_auth_header(&eng.config_metadata, secret_str)?;
-        let (http_status, raw_body) =
-            execute_http_connector_call(&method, target, (&h_name, &h_val), req.body.as_ref())
-                .await?;
+        let timeout = resolve_connector_timeout(&eng.config_metadata);
+        let (http_status, raw_body) = execute_http_connector_call(
+            &method,
+            target,
+            (&h_name, &h_val),
+            req.body.as_ref(),
+            timeout,
+        )
+        .await?;
         let allowed_fields: Option<Vec<String>> = eng
             .config_metadata
             .get("allowed_response_fields")
@@ -681,4 +699,33 @@ async fn execute_credential_use(
         "result": connector_output,
         "parameters_accepted": req.parameters.is_object() || req.parameters.is_null(),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_connector_timeout_defaults_to_90s_and_clamps_bounds() {
+        assert_eq!(
+            resolve_connector_timeout(&json!({})),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            resolve_connector_timeout(&json!({ "timeout_seconds": 30 })),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolve_connector_timeout(&json!({ "timeout_seconds": 1 })),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            resolve_connector_timeout(&json!({ "timeout_seconds": 300 })),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            resolve_connector_timeout(&json!({ "timeout_seconds": "invalid" })),
+            Duration::from_secs(90)
+        );
+    }
 }
